@@ -1,0 +1,6 @@
+UserPrincipalName,Reason
+breakglass01@contoso-lab.onmicrosoft.com,Emergency access
+svc-scanner@contoso-lab.onmicrosoft.com,Scan-to-email service account (no interactive sign-in)
+svc-sync@contoso-lab.onmicrosoft.com,Directory sync
+frontdesk-shared@contoso-lab.onmicrosoft.com,Shared front-desk account
+conf-room-a@contoso-lab.onmicrosoft.com,Conference room resource account

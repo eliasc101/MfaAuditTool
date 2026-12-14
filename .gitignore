@@ -1,0 +1,3 @@
+# Reports, logs, snapshots and change logs written by the tool (default
+# -OutputPath). They hold lab tenant data and must never be committed.
+MfaAuditTool-Output/
