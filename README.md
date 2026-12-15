@@ -28,6 +28,8 @@ Each user gets exactly one of four verdicts:
 >
 > **Interactive admin-workstation tool. It is NOT for RMM deployment** or
 > scheduled tasks: it signs in as you and asks you to confirm on screen.
+>
+> To build the lab tenant, see [Lab setup](#lab-setup).
 
 ---
 
@@ -43,6 +45,7 @@ Each user gets exactly one of four verdicts:
 - [Output files](#output-files)
 - [Restore procedure](#restore-procedure)
 - [Exit codes](#exit-codes)
+- [Lab setup](#lab-setup)
 - [Running the tests](#running-the-tests)
 - [Known limitations](#known-limitations)
 
@@ -56,6 +59,11 @@ Each user gets exactly one of four verdicts:
 | `MfaAuditTool.psm1` | All the logic. Must stay in the same folder as the script. |
 | `tests/MfaAuditTool.Tests.ps1` | Pester 5 tests (run against a fake tenant, never a real one). |
 | `samples/exclusions.sample.csv` | Example exclusion list (fictional accounts). |
+| `lab/Initialize-MfaLab.ps1` | Lab harness: seeds an empty lab tenant. See [Lab setup](#lab-setup). |
+| `lab/Reset-MfaLab.ps1` | Lab harness: brings the lab back to its table and switches scenarios. |
+| `lab/MfaLab.psm1` | Lab harness logic. Must stay in the same folder as the two lab scripts. |
+| `lab/tests/MfaLab.Tests.ps1` | Pester 5 tests for the lab harness, including end-to-end runs of the tool against a fake lab tenant. |
+| `lab/output/` | Created by the first lab run: credentials, the lab exclusion list and logs. Kept out of Git. |
 
 ## Prerequisites
 
@@ -354,6 +362,288 @@ run's snapshot. Exclusions and the admin-role rule still apply to restores.
 | `1` | Stopped by a check before any change: parameters, sign-in, missing consent, wrong tenant, roles, exclusion, guard, unknown user, typed confirmation. |
 | `2` | At least one change failed or could not be verified (partial enforcement). |
 
+## Lab setup
+
+Lab harness 1.0.0 · 2026-12-15. Two scripts in `lab\` seed and reset an
+isolated Microsoft 365 **lab** tenant (Business Premium trial, fictional users
+only) for testing this tool. They are a test harness, separate from the tool,
+and follow the same rules: PowerShell 7.2+, Microsoft.Graph.Authentication only,
+every Graph call through `Invoke-MgGraphRequest`, delegated interactive sign-in
+with `-ContextScope Process`, nothing stored, `Disconnect-MgGraph` at the end.
+
+> **Lab tenant only.** Both scripts stop unless the signed-in tenant's initial
+> domain is the one you give and the tenant has at most 50 users, and they only
+> ever change objects they tagged. Never point them at a real tenant.
+
+### 1. Get a lab tenant
+
+1. Sign up for a **Microsoft 365 Business Premium** free trial with a new
+   organization: on the Microsoft 365 Products site, select Business Premium,
+   then **Try free for 1 month**, and follow the steps
+   ([Try or buy a Microsoft 365 for business subscription](https://learn.microsoft.com/microsoft-365/commerce/try-or-buy-microsoft-365)).
+   You don't need an existing Microsoft account.
+2. The organization name you choose becomes the **initial domain**, for example
+   `CascadeRidgeLab.onmicrosoft.com`. Use fictional names and data only.
+3. The account you create is the tenant's **Global Administrator**. The scripts
+   sign in with it; the tables below call it `labadmin`. Security Defaults is on
+   in a new tenant, so this account registers Microsoft Authenticator at its
+   first sign-in ([Security defaults](https://learn.microsoft.com/entra/fundamentals/security-defaults)).
+4. A trial-only tenant lasts 30 days. At the end of the trial the subscription
+   renews to a paid annual subscription by default, unless you turn off
+   recurring billing (Microsoft 365 admin center, **Billing > Your products**).
+
+### 2. Prerequisites
+
+- PowerShell 7.2 or later and Microsoft.Graph.Authentication (see
+  [Prerequisites](#prerequisites)).
+- Sign in as the trial's Global Administrator (**active**). The first run shows
+  a consent screen for "Microsoft Graph Command Line Tools" with the
+  [12 scopes below](#lab-graph-permissions-scopes); accept it.
+- Run the commands from the root of this repository.
+
+### 3. Seed the lab (Initialize)
+
+```powershell
+# Dry run first: signs in, runs every safety check, shows every change, changes nothing
+.\lab\Initialize-MfaLab.ps1 -LabTenantDomain CascadeRidgeLab.onmicrosoft.com -WhatIf
+
+# The real run: shows the same list, then asks you to TYPE the lab domain
+.\lab\Initialize-MfaLab.ps1 -LabTenantDomain CascadeRidgeLab.onmicrosoft.com
+```
+
+On a new trial the ConditionalAccess scenario (the default) plans **33
+changes**: Security Defaults OFF (behind a loud banner), 16 users, 2 per-user
+MFA states, 3 phones, 4 role assignments, 2 groups, 2 group members, the
+LAB-Office named location and 2 Conditional Access policies. With
+`-Scenario SecurityDefaults` it plans 29 (Security Defaults stays on; no named
+location or policy). Type the lab domain to go ahead; anything else cancels with
+no change. Initialize refuses to run when lab objects already exist: use Reset.
+
+What it creates (UPN `<name>@<lab domain>`; companyName `MfaLabSeed`; a random
+24-character password; `forceChangePasswordNextSignIn = false`; per-user MFA
+Disabled unless listed; roles are permanent active assignments):
+
+| User | Set up as |
+|---|---|
+| `lab.protected` | Per-user MFA Enforced, phone +1 2065550101 |
+| `lab.enabled.noreg` | Per-user MFA Enabled, no methods |
+| `lab.registered` | Phone +1 2065550102 |
+| `lab.unprotected1`, `lab.unprotected2` | No methods |
+| `lab.ca.full` | Member of LAB-CA-MFA-Full, phone +1 2065550103 |
+| `lab.ca.partial` | Member of LAB-CA-MFA-Partial, no methods |
+| `lab.roleholder` | Helpdesk Administrator, no methods |
+| `lab.disabled` | Sign-in blocked (`accountEnabled = false`) |
+| `breakglass01` | Excluded from both lab policies; exclusion list |
+| `svc-scanner`, `svc-sync`, `frontdesk-shared`, `conf-room-a` | Exclusion list |
+| `op.reader` | Global Reader (operator for Report) |
+| `op.policyadmin` | Authentication Policy Administrator + Global Reader (operator for EnforceUser / EnforceAll) |
+
+Phones are fictional numbers from +1 206 555-0100 to 0199.
+ConditionalAccess scenario: Security Defaults OFF; named location **LAB-Office**
+(IP range `203.0.113.0/24`, not trusted); two **enabled** policies, each for its
+group, all cloud apps, all client apps, grant **Require MFA**, excluding
+`breakglass01`. **LAB-CA-MFA-Partial** also excludes LAB-Office, a narrowing
+condition, so the tool rates it Partial.
+SecurityDefaults scenario: Security Defaults ON and no LAB- policy.
+
+### 4. Run the tool against the lab
+
+Sign in as `op.reader`; its password is in `lab\output\LabCredentials.csv`. Use
+`-UseDeviceCode` and a private browser window, so the browser does not reuse the
+admin's session.
+
+```powershell
+.\Invoke-MfaAuditTool.ps1 -Mode Report -TenantId CascadeRidgeLab.onmicrosoft.com -ExclusionListPath .\lab\output\exclusions.lab.csv -UseDeviceCode
+```
+
+Expected verdicts in `MfaReport.csv`:
+
+| User | ConditionalAccess scenario | SecurityDefaults scenario |
+|---|---|---|
+| `lab.protected` | Protected | Protected |
+| `lab.enabled.noreg` | Enforced, not registered | Enforced, not registered |
+| `lab.registered` | Registered, not enforced | Protected |
+| `lab.unprotected1`, `lab.unprotected2` | Unprotected | Enforced, not registered |
+| `lab.ca.full` | Protected (CaCoverage Full) | Protected |
+| `lab.ca.partial` | Unprotected, ReviewFlag `Partial CA coverage - manual review` | Enforced, not registered |
+| `lab.roleholder` | Unprotected | Enforced, not registered |
+| `lab.disabled` | Out of scope (`Disabled`) | Out of scope (`Disabled`) |
+| `breakglass01`, `svc-scanner`, `svc-sync`, `frontdesk-shared`, `conf-room-a` | Out of scope (`Excluded: <reason>`) | Out of scope (`Excluded: <reason>`) |
+| `op.reader`, `op.policyadmin` | Unprotected ¹ | Enforced, not registered ¹ |
+| `labadmin` (the trial's Global Administrator) | Registered, not enforced ² | Protected ² |
+
+1. The operators have no MFA method until you register one. Under Security
+   Defaults, users must register at sign-in (the 14-day grace period was removed
+   on July 29, 2024), so an operator that has signed in reads **Protected** in
+   the SecurityDefaults scenario and **Registered, not enforced** in the
+   ConditionalAccess scenario. Reset never deletes the operators' methods.
+2. Assumes `labadmin` registered Microsoft Authenticator at its first sign-in
+   (step 1.3).
+
+Other enabled Conditional Access policies change these verdicts. Initialize and
+Reset warn about every enabled policy that is not a lab policy, and never change
+it. With Security Defaults off, Microsoft can add
+[Microsoft-managed policies](https://learn.microsoft.com/entra/identity/conditional-access/managed-policies)
+in Report-only state (no effect on the verdicts) and turn them on no less than 30
+days later.
+
+#### Expected EnforceAll -WhatIf result (ConditionalAccess scenario, as `op.policyadmin`)
+
+```powershell
+.\Invoke-MfaAuditTool.ps1 -Mode EnforceAll -TenantId CascadeRidgeLab.onmicrosoft.com -ExclusionListPath .\lab\output\exclusions.lab.csv -UseDeviceCode -WhatIf
+```
+
+- `WhatIf-<RunId>.csv` contains exactly `lab.registered`, `lab.unprotected1`,
+  `lab.unprotected2`.
+- Skipped (admin-role rule, operator is not Global Administrator):
+  `lab.roleholder`, `op.reader`, `op.policyadmin`, `labadmin`.
+- Skipped (CA guard): `lab.ca.full`, `lab.ca.partial`.
+- Not listed (out of scope): `breakglass01`, `svc-scanner`, `svc-sync`,
+  `frontdesk-shared`, `conf-room-a`, `lab.disabled`.
+- Not listed (per-user MFA already Enabled or Enforced): `lab.protected`,
+  `lab.enabled.noreg`.
+
+The run adds 3 rows with Result `WhatIf` and 6 with Result `Skipped` to
+`ChangeLog.csv`.
+Nothing changes, and the exit code is 0. In the SecurityDefaults scenario,
+EnforceAll stops before choosing targets because Security Defaults is on (exit
+code 1). That is by design.
+
+### 5. Reset the lab and switch scenarios
+
+```powershell
+# Back to the lab table in the ConditionalAccess scenario (the default)
+.\lab\Reset-MfaLab.ps1 -LabTenantDomain CascadeRidgeLab.onmicrosoft.com -WhatIf
+.\lab\Reset-MfaLab.ps1 -LabTenantDomain CascadeRidgeLab.onmicrosoft.com
+
+# TC-05: switch to Security Defaults (deletes the LAB- policies, then turns Security Defaults ON)
+.\lab\Reset-MfaLab.ps1 -LabTenantDomain CascadeRidgeLab.onmicrosoft.com -Scenario SecurityDefaults
+
+# And back (turns Security Defaults OFF, then re-creates the LAB- policies)
+.\lab\Reset-MfaLab.ps1 -LabTenantDomain CascadeRidgeLab.onmicrosoft.com -Scenario ConditionalAccess
+```
+
+Reset does not remember the scenario: without `-Scenario` it uses
+ConditionalAccess, so pass `-Scenario SecurityDefaults` every time to stay in
+that scenario. Reset changes **tagged objects only** and is safe to run again: a
+second run right after the first says "Nothing to change" and asks nothing.
+
+- Re-creates missing lab users (new password, written to `LabCredentials.csv`)
+  and groups; in the ConditionalAccess scenario also the named location and
+  the policies.
+- Sets every lab user's per-user MFA state and sign-in back to the table.
+- Deletes every method that is not in the table and adds the table's phone.
+  Passwords are never touched. `op.reader` and `op.policyadmin` are skipped, so
+  MFA you registered to sign in as them stays.
+- A lab user keeps exactly its table roles.
+- Lab groups: adds missing table members and removes other lab users. A member
+  that is **not** a lab user (for example an admin you added by hand) is
+  reported and never removed.
+- ConditionalAccess: sets LAB-Office back to its range. A lab policy that differs
+  from its definition is deleted and re-created. Duplicates and any other LAB-
+  policy are deleted.
+- SecurityDefaults: deletes every LAB- policy, then turns Security Defaults on.
+  The groups and the named location stay.
+- Reported only, never changed: tagged users not in the table, groups or
+  locations with duplicate names, untagged group members, and enabled policies
+  that are not lab policies.
+
+### Lab safety features
+
+Nothing is changed before all of these pass:
+
+1. `-LabTenantDomain` is mandatory and must be a `<name>.onmicrosoft.com` domain.
+2. After sign-in, the tenant's **initial** domain must be `-LabTenantDomain`
+   (letter case ignored, as in DNS), and the sign-in's tenant ID must be that
+   organization. Otherwise the script stops and names the real initial domain.
+3. Stops if the tenant has **more than 50 users** (a real tenant would).
+4. Stops unless the signed-in admin holds Global Administrator (active).
+5. Stops if a lab UPN belongs to the signed-in admin or to a user that is not
+   tagged.
+6. Initialize only: stops if lab objects already exist.
+7. Shows every planned change, with a loud banner before Security Defaults is
+   turned off or on. `-WhatIf` stops here. Otherwise you must **type the lab
+   domain**; anything else cancels. There is no `-Force`.
+8. Changes run in order and stop at the first failure (exit code 2). Run Reset
+   to finish.
+
+**Tagging.** Users created by the lab get companyName `MfaLabSeed`; groups,
+the named location and policies get the name prefix `LAB-`. Only tagged objects
+are ever modified or deleted. The signed-in admin is never changed, even if
+tagged. The one tenant-wide change is Security Defaults, and only when the
+scenario needs it.
+
+### Lab Graph permissions (scopes)
+
+Delegated scopes, all asked for at sign-in (Initialize and Reset ask for the
+same list). Each is the least-privileged permission Microsoft Learn lists for
+the calls that need it, checked on 2026-12-15. The list lives in one place:
+`$Script:Scopes` in `lab\MfaLab.psm1`.
+
+| Scope | Used for | Microsoft Learn |
+|---|---|---|
+| `User.Read` | Tenant ID and domains, the signed-in admin, the admin's roles | [List organization](https://learn.microsoft.com/graph/api/organization-list?view=graph-rest-1.0), [Get user](https://learn.microsoft.com/graph/api/user-get?view=graph-rest-1.0), [List memberOf](https://learn.microsoft.com/graph/api/user-list-memberof?view=graph-rest-1.0) |
+| `User.Read.All` | List users (companyName, accountEnabled) | [List users](https://learn.microsoft.com/graph/api/user-list?view=graph-rest-1.0) |
+| `User.Create` | Create users | [Create user](https://learn.microsoft.com/graph/api/user-post-users?view=graph-rest-1.0) |
+| `User.EnableDisableAccount.All` | Block or allow sign-in (with `User.Read.All`, the least-privileged pair for `accountEnabled`) | [Update user](https://learn.microsoft.com/graph/api/user-update?view=graph-rest-1.0) |
+| `UserAuthenticationMethod.ReadWrite.All` | List methods, add phones, delete methods | [List methods](https://learn.microsoft.com/graph/api/authentication-list-methods?view=graph-rest-1.0), [Add phone](https://learn.microsoft.com/graph/api/authentication-post-phonemethods?view=graph-rest-1.0), [Delete phone](https://learn.microsoft.com/graph/api/phoneauthenticationmethod-delete?view=graph-rest-1.0) (and the other method types' delete pages) |
+| `Policy.Read.All` | Read per-user MFA (beta), Security Defaults, CA policies, named locations | [Get method states](https://learn.microsoft.com/graph/api/authentication-get?view=graph-rest-beta), [Security Defaults](https://learn.microsoft.com/graph/api/identitysecuritydefaultsenforcementpolicy-get?view=graph-rest-1.0), [List CA policies](https://learn.microsoft.com/graph/api/conditionalaccessroot-list-policies?view=graph-rest-1.0), [List named locations](https://learn.microsoft.com/graph/api/conditionalaccessroot-list-namedlocations?view=graph-rest-1.0) |
+| `Policy.ReadWrite.AuthenticationMethod` | Set per-user MFA (beta) | [Update method states](https://learn.microsoft.com/graph/api/authentication-update?view=graph-rest-beta) |
+| `Group.ReadWrite.All` | Create and list the lab groups | [Create group](https://learn.microsoft.com/graph/api/group-post-groups?view=graph-rest-1.0), [List groups](https://learn.microsoft.com/graph/api/group-list?view=graph-rest-1.0) |
+| `GroupMember.ReadWrite.All` | List, add and remove group members | [List members](https://learn.microsoft.com/graph/api/group-list-members?view=graph-rest-1.0), [Add member](https://learn.microsoft.com/graph/api/group-post-members?view=graph-rest-1.0), [Remove member](https://learn.microsoft.com/graph/api/group-delete-members?view=graph-rest-1.0) |
+| `Policy.ReadWrite.ConditionalAccess` | Create and delete CA policies; create and update the named location; Security Defaults (see below) | [Create CA policy](https://learn.microsoft.com/graph/api/conditionalaccessroot-post-policies?view=graph-rest-1.0), [Delete CA policy](https://learn.microsoft.com/graph/api/conditionalaccesspolicy-delete?view=graph-rest-1.0), [Create named location](https://learn.microsoft.com/graph/api/conditionalaccessroot-post-namedlocations?view=graph-rest-1.0), [Update named location](https://learn.microsoft.com/graph/api/ipnamedlocation-update?view=graph-rest-1.0) |
+| `Policy.ReadWrite.SecurityDefaults` | Turn Security Defaults off or on (see below) | [Update Security Defaults](https://learn.microsoft.com/graph/api/identitysecuritydefaultsenforcementpolicy-update?view=graph-rest-1.0), [Permissions reference](https://learn.microsoft.com/graph/permissions-reference) |
+| `RoleManagement.ReadWrite.Directory` | List, add and remove role assignments | [Create role assignment](https://learn.microsoft.com/graph/api/rbacapplication-post-roleassignments?view=graph-rest-1.0), [Delete role assignment](https://learn.microsoft.com/graph/api/unifiedroleassignment-delete?view=graph-rest-1.0) |
+
+**Why two scopes for Security Defaults.** The
+[Update Security Defaults](https://learn.microsoft.com/graph/api/identitysecuritydefaultsenforcementpolicy-update?view=graph-rest-1.0)
+page lists `Policy.Read.All` as least privileged and "`Policy.Read.All` and
+`Policy.ReadWrite.ConditionalAccess`" as higher. The
+[permissions reference](https://learn.microsoft.com/graph/permissions-reference)
+also has `Policy.ReadWrite.SecurityDefaults` ("Read and write your
+organization's security defaults policy"), which that page does not list. Both
+are asked for up front, so turning Security Defaults off or on works whichever
+one Graph checks, and no second consent is needed in the middle of a run.
+
+**Why not `UserAuthMethod-Phone.ReadWrite`.** The add-phone page lists it as
+least privileged, but it covers only the signed-in user's own phone methods. The
+lab adds phones to other users, and also lists and deletes their other methods,
+so it uses `UserAuthenticationMethod.ReadWrite.All`.
+
+No scope is marked TODO-VERIFY.
+
+Role template IDs (checked against the
+[built-in roles page](https://learn.microsoft.com/entra/identity/role-based-access-control/permissions-reference)):
+
+| Role | Template ID | Used for |
+|---|---|---|
+| Global Administrator | `62e90394-69f5-4237-9190-012177145e10` | The signed-in admin must hold it |
+| Global Reader | `f2ef992c-3afb-46b9-b7cf-a126ee74c451` | `op.reader`, `op.policyadmin` |
+| Authentication Policy Administrator | `0526716b-113d-4c15-b2c8-68e3c22b9f80` | `op.policyadmin` |
+| Helpdesk Administrator | `729827e3-9c14-49f7-bb1b-9608f156bbb8` | `lab.roleholder` |
+
+### Lab output files
+
+Everything goes to `lab\output\`, which `.gitignore` keeps out of Git:
+
+| File | Contents |
+|---|---|
+| `LabCredentials.csv` | `UserPrincipalName, Password, SetOnUtc` for every user the lab created or re-created. **Plain text.** |
+| `exclusions.lab.csv` | The exclusion list for the tool's `-ExclusionListPath`: `breakglass01`, `svc-scanner`, `svc-sync`, `frontdesk-shared`, `conf-room-a`. Written on every run, `-WhatIf` included. |
+| `InitializeLog.txt`, `ResetLog.txt` | Every step of every run, timestamped and appended. No passwords. |
+
+> **Delete `lab\output\LabCredentials.csv` when the project ends.** It holds the
+> lab users' passwords in plain text. Every run ends with this reminder while
+> the file exists.
+
+### Lab exit codes
+
+| Code | Meaning |
+|---|---|
+| `0` | Done, nothing to change, or a `-WhatIf` run. |
+| `1` | Stopped by a check, or cancelled at the typed confirmation. Nothing was changed. |
+| `2` | A change failed. The changes before it were made; run Reset to finish. |
+
 ## Running the tests
 
 The tests never touch a real tenant: every Graph call, the sign-in,
@@ -365,13 +655,18 @@ checked against the real cmdlets).
 Install-Module Pester -MinimumVersion 5.0 -Scope CurrentUser -SkipPublisherCheck
 Install-Module PSScriptAnalyzer -Scope CurrentUser
 
-# From the root of this repository
-Invoke-Pester -Path .\tests -Output Detailed
+# From the root of this repository: the tool's tests and the lab harness tests
+Invoke-Pester -Path .\tests, .\lab\tests -Output Detailed
 Invoke-ScriptAnalyzer -Path . -Recurse
 ```
 
 Test names start with their test-case ID (TC-01 to TC-16); the index is in the
 help at the top of `tests\MfaAuditTool.Tests.ps1`.
+
+The lab tests run Initialize and Reset against a fake lab tenant, then run the
+tool's Report and EnforceAll `-WhatIf` against it as `op.reader` and
+`op.policyadmin`, and check the expected verdicts and the EnforceAll result in
+[Lab setup](#lab-setup).
 
 ## Known limitations
 
