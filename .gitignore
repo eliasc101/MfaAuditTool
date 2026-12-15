@@ -1,3 +1,7 @@
 # Reports, logs, snapshots and change logs written by the tool (default
 # -OutputPath). They hold lab tenant data and must never be committed.
 MfaAuditTool-Output/
+
+# Lab harness output (lab/output): LabCredentials.csv holds the lab users'
+# passwords in plain text, plus the lab logs and exclusion list. Never commit it.
+lab/output/
