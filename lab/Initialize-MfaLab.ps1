@@ -1,14 +1,15 @@
 ﻿<#
 .SYNOPSIS
     MFA Audit Tool — Lab harness
-    Version 1.0.0
-    2026-12-15
+    Version 1.1.0
+    2026-12-16
     Author: Elias Karam
     Academic project — lab use only.
 
     Initialize-MfaLab.ps1 - Seeds an EMPTY, isolated Microsoft 365 lab tenant
     (Business Premium trial, fictional users only) with the users, groups, named
-    location and Conditional Access policies the MFA Audit Tool is tested against.
+    location, Conditional Access policies and SMS method setting the MFA Audit
+    Tool is tested against.
 
 .DESCRIPTION
     A test harness for the MFA Audit Tool, separate from the tool itself. Run it
@@ -32,7 +33,17 @@
     Every user: per-user MFA Disabled unless listed otherwise, companyName =
     MfaLabSeed, a random 24-character password, forceChangePasswordNextSignIn =
     false. Roles are permanent ACTIVE assignments (not PIM).
-    Groups LAB-CA-MFA-Full and LAB-CA-MFA-Partial (security groups).
+    Groups LAB-CA-MFA-Full, LAB-CA-MFA-Partial and LAB-SMS-Methods (security
+    groups). LAB-SMS-Methods holds the three users with a phone: lab.protected,
+    lab.registered and lab.ca.full.
+    SMS in the authentication methods policy (both scenarios): a new tenant has
+    SMS disabled, so those phones would be "Disabled by policy". The lab sets SMS
+    to enabled for LAB-SMS-Methods ONLY, "Enable first factor sign-in" off
+    (isUsableForSignIn false), no exclusions. Two changes, each read back: first
+    the target (SMS still off), then the state. If the target does not read back
+    as planned, the run stops BEFORE SMS is turned on (exit 2) and prints the
+    admin center steps to do it by hand. No other authentication method (Voice,
+    Microsoft Authenticator, ...) is ever changed.
     Scenario ConditionalAccess (default): Security Defaults OFF; IP named location
     LAB-Office (203.0.113.0/24, not trusted); two ENABLED policies, each for its
     group, all cloud apps, require MFA, excluding breakglass01. LAB-CA-MFA-Partial
@@ -58,23 +69,28 @@
         6. Stops if a lab UPN belongs to the signed-in admin or an untagged user.
         7. Stops if lab objects already exist (use Reset-MfaLab.ps1).
         8. Shows every planned change (a loud banner before Security Defaults is
-           turned off or on). -WhatIf stops here. Otherwise you must TYPE the lab
-           domain; anything else cancels with no change. There is no -Force.
+           turned off or on, and before SMS is changed, with its before -> after
+           setting). -WhatIf stops here. Otherwise you must TYPE the lab domain;
+           anything else cancels with no change. There is no -Force.
         9. Changes are made in order and the run stops at the first failure.
     Only tagged objects are ever changed: users with companyName MfaLabSeed and
     groups, named locations and CA policies whose name starts with "LAB-". The
-    signed-in admin is never changed. The one tenant-wide change is Security
-    Defaults, and only when the scenario needs it.
+    signed-in admin is never changed. The tenant-wide changes are Security
+    Defaults (only when the scenario needs it) and SMS in the authentication
+    methods policy (for LAB-SMS-Methods only).
 
-    DELEGATED GRAPH SCOPES (least privileged, checked on Microsoft Learn 2026-12-15)
+    DELEGATED GRAPH SCOPES (least privileged, checked on Microsoft Learn 2026-12-15;
+    the SMS calls checked 2026-12-16)
         User.Read                               tenant, signed-in admin, admin's roles
         User.Read.All                           list users (companyName, accountEnabled)
         User.Create                             create users
         User.EnableDisableAccount.All           block/allow sign-in (Reset)
         UserAuthenticationMethod.ReadWrite.All  list, add (phone) and delete methods
         Policy.Read.All                         read per-user MFA, Security Defaults,
-                                                CA policies, named locations
-        Policy.ReadWrite.AuthenticationMethod   set per-user MFA (beta endpoint)
+                                                CA policies, named locations, the
+                                                authentication methods policy
+        Policy.ReadWrite.AuthenticationMethod   set per-user MFA (beta endpoint);
+                                                set SMS in the methods policy
         Group.ReadWrite.All                     create and list groups
         GroupMember.ReadWrite.All               list, add and remove group members
         Policy.ReadWrite.ConditionalAccess      CA policies, named location, and
@@ -88,6 +104,10 @@
     UserAuthenticationMethod.ReadWrite.All: the add-phone page lists
     UserAuthMethod-Phone.ReadWrite first, but that one covers only the signed-in
     user's own phone methods, and the lab adds them to other users.
+    Authentication methods policy: the GET page lists
+    Policy.Read.AuthenticationMethod as least privileged, and
+    "Policy.ReadWrite.AuthenticationMethod, Policy.Read.All" as higher. Both of
+    those are asked for anyway (see above), so no scope is added for SMS.
 
 .PARAMETER LabTenantDomain
     The lab tenant's INITIAL domain, for example CascadeRidgeLab.onmicrosoft.com.

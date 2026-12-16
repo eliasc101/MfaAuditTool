@@ -364,7 +364,7 @@ run's snapshot. Exclusions and the admin-role rule still apply to restores.
 
 ## Lab setup
 
-Lab harness 1.0.0 · 2026-12-15. Two scripts in `lab\` seed and reset an
+Lab harness 1.1.0 · 2026-12-16. Two scripts in `lab\` seed and reset an
 isolated Microsoft 365 **lab** tenant (Business Premium trial, fictional users
 only) for testing this tool. They are a test harness, separate from the tool,
 and follow the same rules: PowerShell 7.2+, Microsoft.Graph.Authentication only,
@@ -411,12 +411,13 @@ with `-ContextScope Process`, nothing stored, `Disconnect-MgGraph` at the end.
 .\lab\Initialize-MfaLab.ps1 -LabTenantDomain CascadeRidgeLab.onmicrosoft.com
 ```
 
-On a new trial the ConditionalAccess scenario (the default) plans **33
-changes**: Security Defaults OFF (behind a loud banner), 16 users, 2 per-user
-MFA states, 3 phones, 4 role assignments, 2 groups, 2 group members, the
-LAB-Office named location and 2 Conditional Access policies. With
-`-Scenario SecurityDefaults` it plans 29 (Security Defaults stays on; no named
-location or policy). Type the lab domain to go ahead; anything else cancels with
+On a new trial the ConditionalAccess scenario (the default) plans **38
+changes**: Security Defaults OFF, 16 users, 2 per-user MFA states, 3 phones, 4
+role assignments, 3 groups, 5 group members, SMS in the authentication methods
+policy, the LAB-Office named location and 2 Conditional Access policies. The two
+tenant-wide changes (Security Defaults and SMS) are each shown behind a loud
+banner first. With `-Scenario SecurityDefaults` it plans 34 (Security Defaults
+stays on; no named location or policy; SMS is set the same way). Type the lab domain to go ahead; anything else cancels with
 no change. Initialize refuses to run when lab objects already exist: use Reset.
 
 What it creates (UPN `<name>@<lab domain>`; companyName `MfaLabSeed`; a random
@@ -425,11 +426,11 @@ Disabled unless listed; roles are permanent active assignments):
 
 | User | Set up as |
 |---|---|
-| `lab.protected` | Per-user MFA Enforced, phone +1 2065550101 |
+| `lab.protected` | Per-user MFA Enforced, phone +1 2065550101, member of LAB-SMS-Methods |
 | `lab.enabled.noreg` | Per-user MFA Enabled, no methods |
-| `lab.registered` | Phone +1 2065550102 |
+| `lab.registered` | Phone +1 2065550102, member of LAB-SMS-Methods |
 | `lab.unprotected1`, `lab.unprotected2` | No methods |
-| `lab.ca.full` | Member of LAB-CA-MFA-Full, phone +1 2065550103 |
+| `lab.ca.full` | Member of LAB-CA-MFA-Full, phone +1 2065550103, member of LAB-SMS-Methods |
 | `lab.ca.partial` | Member of LAB-CA-MFA-Partial, no methods |
 | `lab.roleholder` | Helpdesk Administrator, no methods |
 | `lab.disabled` | Sign-in blocked (`accountEnabled = false`) |
@@ -445,6 +446,91 @@ group, all cloud apps, all client apps, grant **Require MFA**, excluding
 `breakglass01`. **LAB-CA-MFA-Partial** also excludes LAB-Office, a narrowing
 condition, so the tool rates it Partial.
 SecurityDefaults scenario: Security Defaults ON and no LAB- policy.
+Both scenarios: SMS in the authentication methods policy is enabled for the
+group **LAB-SMS-Methods** only (next section).
+
+#### SMS in the authentication methods policy
+
+A new tenant has SMS and Voice call **disabled** in its authentication methods
+policy. A phone method the lab adds would then be listed in Entra under
+"Non-usable authentication methods – Disabled by policy": registered, but not
+usable. So the lab turns SMS on for the users that have a phone, and nothing
+else:
+
+- **LAB-SMS-Methods** (security group): exactly `lab.protected`,
+  `lab.registered` and `lab.ca.full`.
+- **SMS** (Authentication methods > Policies > SMS): **enabled**, target
+  **LAB-SMS-Methods only**, **Enable first factor sign-in** not selected
+  (`isUsableForSignIn = false`: SMS is an MFA method, not a way to sign in
+  without a password), no exclusions.
+- Voice call and every other method (Microsoft Authenticator, FIDO2, ...) are
+  never changed. Voice would not help anyway: "Phone call verification isn't
+  available for Microsoft Entra tenants with trial subscriptions"
+  ([Authentication methods in Microsoft Entra ID - Voice call](https://learn.microsoft.com/entra/identity/authentication/concept-authentication-phone-options)).
+
+The change is made through Graph in two steps, each read back (up to 3 reads,
+10 seconds apart): first the target (LAB-SMS-Methods only, no exclusions) while
+SMS keeps its current state, then the state (enabled). If the target does not
+read back exactly, the run stops **before SMS is turned on** (exit code 2). This
+check exists because the
+[Update smsAuthenticationMethodConfiguration](https://learn.microsoft.com/graph/api/smsauthenticationmethodconfiguration-update?view=graph-rest-1.0)
+page (v1.0 and beta, checked 2026-12-16) lists only `excludeTargets`, `state`
+and `telecomProviderSettings` as properties to update, not `includeTargets`;
+the FIDO2, Microsoft Authenticator and Temporary Access Pass update pages do
+list it. This is the one **TODO-VERIFY** note in the lab code
+(`lab\MfaLab.psm1`, the `SetSmsMethod` step); the read-back is what proves the
+result.
+
+**Confirm it in the Microsoft Entra admin center** after Initialize (or a Reset
+that changed SMS): Entra ID > Authentication methods > Policies > **SMS**. On
+**Enable and Target**, SMS is enabled and the target shows **only
+LAB-SMS-Methods**, and Enable first factor sign-in is not selected.
+
+**If the SMS change fails** (Graph refuses it, or the read-back does not match),
+the script prints these steps (worded as on
+[Authentication methods in Microsoft Entra ID - SMS](https://learn.microsoft.com/entra/identity/authentication/howto-authentication-sms-signin)),
+signed in as at least an Authentication Policy Administrator:
+
+1. Browse to Entra ID > Authentication methods > Policies.
+2. From the list of available authentication methods, select SMS.
+3. Select Enable.
+4. Under Target, choose Select users and add only the group LAB-SMS-Methods.
+   Remove any other target (All users included).
+5. Don't select Enable first factor sign-in.
+6. Select Save.
+7. Check that Enable and Target shows only LAB-SMS-Methods.
+8. Run `Reset-MfaLab.ps1 -WhatIf`: it should no longer list an SMS change. If it
+   still does, that line shows what differs (for example an exclusion; the lab
+   wants none).
+
+**Both scenarios keep the same SMS setting.** Security Defaults does not change
+the authentication methods policy; under it, users "are required to register for
+and use multifactor authentication using the Microsoft Authenticator app using
+notifications" (or an OATH TOTP app), and Learn warns "Don't disable methods for
+your organization if you're using security defaults"
+([Security defaults](https://learn.microsoft.com/entra/fundamentals/security-defaults)).
+The lab only enables SMS for one group and disables nothing. Keeping the same
+setting means switching scenarios changes only Security Defaults and the
+Conditional Access policies, so the two verdict columns below compare like with
+like.
+
+**Retirement of Microsoft-provided SMS and voice.** Microsoft-provided SMS and
+voice authentication is retired on **February 1, 2027** for all users except
+Global Administrators and external users (July 1, 2027 for those). After that,
+users whose only MFA method is SMS or voice must register a passkey at sign-in,
+unless a telephony provider is configured
+([Passkeys by default and retirement of Microsoft-provided SMS and voice authentication](https://learn.microsoft.com/entra/identity/authentication/concept-sms-voice-retirement)).
+This lab's trial expires on **2027-01-14**, before that date, so the expected
+verdict table below holds for the whole life of the lab. A lab built later
+needs another method for these three users.
+
+**Passkeys.** Since September 1, 2026, "users enabled for SMS or voice in the
+Microsoft Entra Authentication Methods Policy (AMP), or in legacy MFA settings,
+are automatically enabled for passkeys in AMP", and as a one-time change the
+registration campaign is set to Microsoft managed (same page). Microsoft may
+therefore change the Passkey (FIDO2) configuration and the registration
+campaign in the lab. The harness never touches, reports or reverts them, and
+the lab users never sign in, so the campaign does not affect the verdicts.
 
 ### 4. Run the tool against the lab
 
@@ -525,8 +611,10 @@ code 1). That is by design.
 
 Reset does not remember the scenario: without `-Scenario` it uses
 ConditionalAccess, so pass `-Scenario SecurityDefaults` every time to stay in
-that scenario. Reset changes **tagged objects only** and is safe to run again: a
-second run right after the first says "Nothing to change" and asks nothing.
+that scenario. Reset changes **tagged objects only** (plus the SMS setting and
+the membership of non-lab members in LAB-SMS-Methods, below) and is safe to run
+again: a second run right after the first says "Nothing to change" and asks
+nothing.
 
 - Re-creates missing lab users (new password, written to `LabCredentials.csv`)
   and groups; in the ConditionalAccess scenario also the named location and
@@ -536,17 +624,25 @@ second run right after the first says "Nothing to change" and asks nothing.
   Passwords are never touched. `op.reader` and `op.policyadmin` are skipped, so
   MFA you registered to sign in as them stays.
 - A lab user keeps exactly its table roles.
-- Lab groups: adds missing table members and removes other lab users. A member
-  that is **not** a lab user (for example an admin you added by hand) is
-  reported and never removed.
+- Lab groups: adds missing table members and removes other lab users. In
+  LAB-CA-MFA-Full and LAB-CA-MFA-Partial, a member that is **not** a lab user
+  (for example an admin you added by hand) is reported and never removed.
+- **LAB-SMS-Methods is the one exception:** every member that is not a lab user
+  is removed too, each as its own planned change, because membership of this
+  group turns SMS on for an account. Only the membership is removed, never the
+  account. If the signed-in admin is a member, the run stops (exit code 1) and
+  changes nothing: remove it from the group yourself.
+- SMS in the authentication methods policy: set back to enabled for
+  LAB-SMS-Methods only, Enable first factor sign-in off, no exclusions (both
+  scenarios; see [SMS in the authentication methods policy](#sms-in-the-authentication-methods-policy)).
 - ConditionalAccess: sets LAB-Office back to its range. A lab policy that differs
   from its definition is deleted and re-created. Duplicates and any other LAB-
   policy are deleted.
 - SecurityDefaults: deletes every LAB- policy, then turns Security Defaults on.
   The groups and the named location stay.
 - Reported only, never changed: tagged users not in the table, groups or
-  locations with duplicate names, untagged group members, and enabled policies
-  that are not lab policies.
+  locations with duplicate names, untagged members of LAB-CA-MFA-Full and
+  LAB-CA-MFA-Partial, and enabled policies that are not lab policies.
 
 ### Lab safety features
 
@@ -561,24 +657,31 @@ Nothing is changed before all of these pass:
 5. Stops if a lab UPN belongs to the signed-in admin or to a user that is not
    tagged.
 6. Initialize only: stops if lab objects already exist.
-7. Shows every planned change, with a loud banner before Security Defaults is
-   turned off or on. `-WhatIf` stops here. Otherwise you must **type the lab
-   domain**; anything else cancels. There is no `-Force`.
-8. Changes run in order and stop at the first failure (exit code 2). Run Reset
-   to finish.
+7. Reset only: stops if the signed-in admin is a member of LAB-SMS-Methods.
+8. Shows every planned change, with a loud banner before Security Defaults is
+   turned off or on and before SMS is changed (with its before → after
+   setting). `-WhatIf` stops here. Otherwise you must **type the lab domain**;
+   anything else cancels. There is no `-Force`.
+9. Changes run in order and stop at the first failure (exit code 2). Run Reset
+   to finish. SMS is turned on only after its target read back as
+   LAB-SMS-Methods only.
 
 **Tagging.** Users created by the lab get companyName `MfaLabSeed`; groups,
 the named location and policies get the name prefix `LAB-`. Only tagged objects
-are ever modified or deleted. The signed-in admin is never changed, even if
-tagged. The one tenant-wide change is Security Defaults, and only when the
-scenario needs it.
+are ever modified or deleted, with one exception: a member of LAB-SMS-Methods
+that is not a lab user loses that membership (never the account itself), because
+the group decides who can use SMS. The signed-in admin is never changed, even if
+tagged. The tenant-wide changes are Security Defaults (only when the scenario
+needs it) and SMS in the authentication methods policy (for LAB-SMS-Methods
+only); no other authentication method is changed.
 
 ### Lab Graph permissions (scopes)
 
 Delegated scopes, all asked for at sign-in (Initialize and Reset ask for the
 same list). Each is the least-privileged permission Microsoft Learn lists for
-the calls that need it, checked on 2026-12-15. The list lives in one place:
-`$Script:Scopes` in `lab\MfaLab.psm1`.
+the calls that need it, checked on 2026-12-15 (the SMS calls on 2026-12-16).
+The list lives in one place: `$Script:Scopes` in `lab\MfaLab.psm1`. Lab harness
+1.1.0 adds no scope.
 
 | Scope | Used for | Microsoft Learn |
 |---|---|---|
@@ -587,8 +690,8 @@ the calls that need it, checked on 2026-12-15. The list lives in one place:
 | `User.Create` | Create users | [Create user](https://learn.microsoft.com/graph/api/user-post-users?view=graph-rest-1.0) |
 | `User.EnableDisableAccount.All` | Block or allow sign-in (with `User.Read.All`, the least-privileged pair for `accountEnabled`) | [Update user](https://learn.microsoft.com/graph/api/user-update?view=graph-rest-1.0) |
 | `UserAuthenticationMethod.ReadWrite.All` | List methods, add phones, delete methods | [List methods](https://learn.microsoft.com/graph/api/authentication-list-methods?view=graph-rest-1.0), [Add phone](https://learn.microsoft.com/graph/api/authentication-post-phonemethods?view=graph-rest-1.0), [Delete phone](https://learn.microsoft.com/graph/api/phoneauthenticationmethod-delete?view=graph-rest-1.0) (and the other method types' delete pages) |
-| `Policy.Read.All` | Read per-user MFA (beta), Security Defaults, CA policies, named locations | [Get method states](https://learn.microsoft.com/graph/api/authentication-get?view=graph-rest-beta), [Security Defaults](https://learn.microsoft.com/graph/api/identitysecuritydefaultsenforcementpolicy-get?view=graph-rest-1.0), [List CA policies](https://learn.microsoft.com/graph/api/conditionalaccessroot-list-policies?view=graph-rest-1.0), [List named locations](https://learn.microsoft.com/graph/api/conditionalaccessroot-list-namedlocations?view=graph-rest-1.0) |
-| `Policy.ReadWrite.AuthenticationMethod` | Set per-user MFA (beta) | [Update method states](https://learn.microsoft.com/graph/api/authentication-update?view=graph-rest-beta) |
+| `Policy.Read.All` | Read per-user MFA (beta), Security Defaults, CA policies, named locations, the authentication methods policy (see below) | [Get method states](https://learn.microsoft.com/graph/api/authentication-get?view=graph-rest-beta), [Security Defaults](https://learn.microsoft.com/graph/api/identitysecuritydefaultsenforcementpolicy-get?view=graph-rest-1.0), [List CA policies](https://learn.microsoft.com/graph/api/conditionalaccessroot-list-policies?view=graph-rest-1.0), [List named locations](https://learn.microsoft.com/graph/api/conditionalaccessroot-list-namedlocations?view=graph-rest-1.0), [Get authenticationMethodsPolicy](https://learn.microsoft.com/graph/api/authenticationmethodspolicy-get?view=graph-rest-1.0) |
+| `Policy.ReadWrite.AuthenticationMethod` | Set per-user MFA (beta); set SMS in the authentication methods policy | [Update method states](https://learn.microsoft.com/graph/api/authentication-update?view=graph-rest-beta), [Update smsAuthenticationMethodConfiguration](https://learn.microsoft.com/graph/api/smsauthenticationmethodconfiguration-update?view=graph-rest-1.0) |
 | `Group.ReadWrite.All` | Create and list the lab groups | [Create group](https://learn.microsoft.com/graph/api/group-post-groups?view=graph-rest-1.0), [List groups](https://learn.microsoft.com/graph/api/group-list?view=graph-rest-1.0) |
 | `GroupMember.ReadWrite.All` | List, add and remove group members | [List members](https://learn.microsoft.com/graph/api/group-list-members?view=graph-rest-1.0), [Add member](https://learn.microsoft.com/graph/api/group-post-members?view=graph-rest-1.0), [Remove member](https://learn.microsoft.com/graph/api/group-delete-members?view=graph-rest-1.0) |
 | `Policy.ReadWrite.ConditionalAccess` | Create and delete CA policies; create and update the named location; Security Defaults (see below) | [Create CA policy](https://learn.microsoft.com/graph/api/conditionalaccessroot-post-policies?view=graph-rest-1.0), [Delete CA policy](https://learn.microsoft.com/graph/api/conditionalaccesspolicy-delete?view=graph-rest-1.0), [Create named location](https://learn.microsoft.com/graph/api/conditionalaccessroot-post-namedlocations?view=graph-rest-1.0), [Update named location](https://learn.microsoft.com/graph/api/ipnamedlocation-update?view=graph-rest-1.0) |
@@ -605,12 +708,21 @@ organization's security defaults policy"), which that page does not list. Both
 are asked for up front, so turning Security Defaults off or on works whichever
 one Graph checks, and no second consent is needed in the middle of a run.
 
+**Reading the authentication methods policy.** The
+[Get authenticationMethodsPolicy](https://learn.microsoft.com/graph/api/authenticationmethodspolicy-get?view=graph-rest-1.0)
+page lists `Policy.Read.AuthenticationMethod` as least privileged and
+"`Policy.ReadWrite.AuthenticationMethod`, `Policy.Read.All`" as higher. The lab
+already asks for both of those for other calls, so it adds no scope for this
+read. Changing SMS needs `Policy.ReadWrite.AuthenticationMethod` (least
+privileged on the update page).
+
 **Why not `UserAuthMethod-Phone.ReadWrite`.** The add-phone page lists it as
 least privileged, but it covers only the signed-in user's own phone methods. The
 lab adds phones to other users, and also lists and deletes their other methods,
 so it uses `UserAuthenticationMethod.ReadWrite.All`.
 
-No scope is marked TODO-VERIFY.
+No scope is marked TODO-VERIFY. One API detail is: the SMS target change (see
+[SMS in the authentication methods policy](#sms-in-the-authentication-methods-policy)).
 
 Role template IDs (checked against the
 [built-in roles page](https://learn.microsoft.com/entra/identity/role-based-access-control/permissions-reference)):
@@ -642,7 +754,7 @@ Everything goes to `lab\output\`, which `.gitignore` keeps out of Git:
 |---|---|
 | `0` | Done, nothing to change, or a `-WhatIf` run. |
 | `1` | Stopped by a check, or cancelled at the typed confirmation. Nothing was changed. |
-| `2` | A change failed. The changes before it were made; run Reset to finish. |
+| `2` | A change failed. The changes before it were made; run Reset to finish. When the failed change is SMS, the run also prints the admin center steps, and SMS was not turned on unless it already was. |
 
 ## Running the tests
 

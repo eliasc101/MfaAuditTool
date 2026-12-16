@@ -1,8 +1,8 @@
 ﻿<#
 .SYNOPSIS
     MFA Audit Tool — Lab harness
-    Version 1.0.0
-    2026-12-15
+    Version 1.1.0
+    2026-12-16
     Author: Elias Karam
     Academic project — lab use only.
 
@@ -17,7 +17,8 @@
     How the file is laid out (search for the "=====" banners):
 
         SETTINGS          Tag, limits, scopes, role IDs, the lab table, the lab's
-                          groups, named location and Conditional Access policies.
+                          groups, SMS method setting, named location and
+                          Conditional Access policies.
         SMALL HELPERS     Safe reading of nested Graph data, phone numbers, passwords.
         RUN STATE, LOG    Output folder, ResetLog.txt / InitializeLog.txt, console.
         MICROSOFT GRAPH   The single Graph wrapper (paging, retries, errors).
@@ -47,7 +48,7 @@ $ErrorActionPreference = 'Stop'
 # SETTINGS
 # =============================================================================
 
-$Script:HarnessVersion = '1.0.0'
+$Script:HarnessVersion = '1.1.0'
 
 # -----------------------------------------------------------------------------
 # The tag. Users the harness creates get companyName = MfaLabSeed. Groups,
@@ -93,9 +94,19 @@ $Script:ReplicationWaitSeconds = 10
 #                                   it covers only the signed-in user's own phone
 #                                   methods; this scope is the page's next option.
 #   Policy.Read.All                 GET per-user MFA (beta), Security Defaults,
-#                                   Conditional Access policies, named locations
+#                                   Conditional Access policies, named locations,
+#                                   and GET /policies/authenticationMethodsPolicy
+#                                   (checked 2026-12-16: that page lists
+#                                   Policy.Read.AuthenticationMethod as least
+#                                   privileged and "Policy.ReadWrite.AuthenticationMethod,
+#                                   Policy.Read.All" as higher; both are asked for
+#                                   anyway, so no scope is added for it)
 #   Policy.ReadWrite.AuthenticationMethod
-#                                   PATCH /beta/users/{id}/authentication/requirements
+#                                   PATCH /beta/users/{id}/authentication/requirements,
+#                                   and PATCH .../authenticationMethodConfigurations/sms
+#                                   (least privileged on "Update
+#                                   smsAuthenticationMethodConfiguration", checked
+#                                   2026-12-16)
 #   Group.ReadWrite.All             POST /groups, GET /groups (Group.Create is
 #                                   application-only)
 #   GroupMember.ReadWrite.All       GET /groups/{id}/members,
@@ -176,10 +187,47 @@ $Script:LabUserTable = @(
 )
 
 # The lab's security groups (both scenarios keep them and their members).
+#   MembersFromPhone      $true: the members are the table users with a Phone
+#                         (not the users that list the group under Groups).
+#   RemoveUntaggedMembers $true: Reset also removes members that are NOT lab
+#                         users, each as its own planned change (never the
+#                         signed-in admin: that stops the run). Only
+#                         LAB-SMS-Methods does this. Being in it lets an account
+#                         use SMS, so an untagged member would change what the
+#                         tenant allows; in the other groups an untagged member
+#                         is only reported.
 $Script:LabGroups = @(
-    @{ Name = 'LAB-CA-MFA-Full'; Description = 'MFA lab: members are fully covered by the LAB-CA-MFA-Full policy.' }
-    @{ Name = 'LAB-CA-MFA-Partial'; Description = 'MFA lab: members are covered by the LAB-CA-MFA-Partial policy, which has a location condition.' }
+    @{ Name = 'LAB-CA-MFA-Full'; Description = 'MFA lab: members are fully covered by the LAB-CA-MFA-Full policy.'; MembersFromPhone = $false; RemoveUntaggedMembers = $false }
+    @{ Name = 'LAB-CA-MFA-Partial'; Description = 'MFA lab: members are covered by the LAB-CA-MFA-Partial policy, which has a location condition.'; MembersFromPhone = $false; RemoveUntaggedMembers = $false }
+    @{ Name = 'LAB-SMS-Methods'; Description = 'MFA lab: members can use SMS as an MFA method (authentication methods policy). Lab users with a phone only.'; MembersFromPhone = $true; RemoveUntaggedMembers = $true }
 )
+
+# -----------------------------------------------------------------------------
+# SMS in the tenant's authentication methods policy (both scenarios). A new
+# tenant has SMS disabled, so the fictional phones the lab adds would be
+# "Disabled by policy". The lab turns SMS on for LAB-SMS-Methods ONLY:
+#   state enabled, includeTargets = that group only (isUsableForSignIn false:
+#   SMS is an MFA method, not a way to sign in instead of a password),
+#   excludeTargets = none.
+# No other authentication method configuration is ever written (the policy GET
+# returns them all; only the SMS entry is used). Microsoft Learn, checked
+# 2026-12-16:
+#   GET   v1.0/policies/authenticationMethodsPolicy
+#         (authenticationMethodConfigurations are expanded on GET)
+#   PATCH v1.0/policies/authenticationMethodsPolicy/authenticationMethodConfigurations/sms
+#         ("Update smsAuthenticationMethodConfiguration": the body must include
+#         @odata.type; properties left out keep their values; 204 No Content)
+# A change is read back up to ReadBackAttempts times, ReadBackWaitSeconds apart.
+# -----------------------------------------------------------------------------
+$Script:LabSms = @{
+    Group               = 'LAB-SMS-Methods'
+    ODataType           = '#microsoft.graph.smsAuthenticationMethodConfiguration'
+    PolicyUri           = 'v1.0/policies/authenticationMethodsPolicy'
+    Uri                 = 'v1.0/policies/authenticationMethodsPolicy/authenticationMethodConfigurations/sms'
+    IsUsableForSignIn   = $false
+    ReadBackAttempts    = 3
+    ReadBackWaitSeconds = 10
+}
 
 # The lab's IP named location (ConditionalAccess scenario). 203.0.113.0/24 is
 # TEST-NET-3, an address range reserved for documentation: no real office.
@@ -212,10 +260,11 @@ $Script:MethodCollections = [ordered]@{
 # Order the planned steps are applied in. Security Defaults goes OFF first (a
 # Conditional Access policy is never created while it is on) and ON last (after
 # the lab's policies are deleted). Every group is created before any member is
-# added.
+# added. SMS (MethodsPolicy) is changed only after LAB-SMS-Methods holds exactly
+# the lab's members.
 $Script:PlanPhases = @(
     'SecurityDefaultsOff', 'PolicyDelete', 'Users', 'PerUserMfa', 'Methods',
-    'Roles', 'Groups', 'GroupMembers', 'Location', 'PolicyCreate', 'SecurityDefaultsOn'
+    'Roles', 'Groups', 'GroupMembers', 'MethodsPolicy', 'Location', 'PolicyCreate', 'SecurityDefaultsOn'
 )
 
 
@@ -441,11 +490,11 @@ function Show-MfaLabConsole {
     }
 }
 
-# A loud, framed warning (used before Security Defaults is turned off or on).
-# The lines also go to the log file.
+# A loud, framed warning (used before a tenant-wide change: Security Defaults
+# off or on, SMS). The lines also go to the log file. An empty line separates.
 function Show-MfaLabBanner {
     [CmdletBinding()]
-    param([Parameter(Mandatory)][string[]]$Line)
+    param([Parameter(Mandatory)][AllowEmptyString()][string[]]$Line)
 
     $frame = '!' * 78
     Write-Host ''
@@ -985,6 +1034,83 @@ function Get-MfaLabExclusionRow {
     }
 }
 
+# What differs between -Configuration (the SMS entry of the authentication
+# methods policy) and the SMS settings the lab wants ($Script:LabSms) for
+# LAB-SMS-Methods with ID -GroupId. One name per difference:
+#   state           SMS is not enabled
+#   includeTargets  not exactly ONE target: group -GroupId, isUsableForSignIn false
+#   excludeTargets  SMS has an exclusion
+# Nothing returned = SMS is as the lab wants it. An empty -GroupId (the group is
+# created in this run) always differs in includeTargets.
+function Get-MfaLabSmsDifference {
+    [CmdletBinding()]
+    [OutputType([string])]
+    param(
+        [AllowNull()][object]$Configuration,
+        [AllowEmptyString()][string]$GroupId = ''
+    )
+
+    if ([string](Get-MfaLabValue -InputObject $Configuration -Path 'state') -ne 'enabled') { 'state' }
+
+    $include = @(Get-MfaLabList -InputObject $Configuration -Path 'includeTargets')
+    $includeOk = [bool]$GroupId -and $include.Count -eq 1
+    if ($includeOk) {
+        $target = $include[0]
+        $includeOk = [string](Get-MfaLabValue -InputObject $target -Path 'targetType') -eq 'group' -and
+            [string](Get-MfaLabValue -InputObject $target -Path 'id') -eq $GroupId -and
+            (Get-MfaLabValue -InputObject $target -Path 'isUsableForSignIn') -eq $Script:LabSms.IsUsableForSignIn
+    }
+    if (-not $includeOk) { 'includeTargets' }
+
+    if (@(Get-MfaLabList -InputObject $Configuration -Path 'excludeTargets').Count -gt 0) { 'excludeTargets' }
+}
+
+# SMS settings as one short line for the plan, the banner and the log:
+#   "disabled, targets: all users, exclusions: none"
+#   "enabled, targets: group LAB-SMS-Methods, exclusions: none"
+# -GroupName: group ID -> name, for the groups the lab knows; any other target
+# is shown by its type and ID.
+function Format-MfaLabSmsState {
+    [CmdletBinding()]
+    [OutputType([string])]
+    param(
+        [AllowNull()][object]$Configuration,
+        [hashtable]$GroupName = @{}
+    )
+
+    $texts = @{}
+    foreach ($list in 'includeTargets', 'excludeTargets') {
+        $described = foreach ($target in @(Get-MfaLabList -InputObject $Configuration -Path $list)) {
+            $id = [string](Get-MfaLabValue -InputObject $target -Path 'id')
+            $text = if ($id -eq 'all_users') { 'all users' }
+            elseif ($GroupName.ContainsKey($id)) { "group $($GroupName[$id])" }
+            else { "$(Get-MfaLabValue -InputObject $target -Path 'targetType') $id".Trim() }
+            if ((Get-MfaLabValue -InputObject $target -Path 'isUsableForSignIn') -eq $true) { $text += ' (SMS sign-in on)' }
+            $text
+        }
+        $texts[$list] = if (@($described).Count -gt 0) { @($described) -join ' + ' } else { 'none' }
+    }
+
+    $state = [string](Get-MfaLabValue -InputObject $Configuration -Path 'state')
+    if (-not $state) { $state = '(no state)' }
+    return "$state, targets: $($texts.includeTargets), exclusions: $($texts.excludeTargets)"
+}
+
+# The body of the FIRST SMS change: the targets only (LAB-SMS-Methods with SMS
+# sign-in off, no exclusions); state is left out, so it stays as it is. The API
+# needs @odata.type in the body.
+function Get-MfaLabSmsTargetBody {
+    [CmdletBinding()]
+    [OutputType([hashtable])]
+    param([Parameter(Mandatory)][string]$GroupId)
+
+    return @{
+        '@odata.type'  = $Script:LabSms.ODataType
+        includeTargets = @(@{ targetType = 'group'; id = $GroupId; isUsableForSignIn = $Script:LabSms.IsUsableForSignIn })
+        excludeTargets = @()
+    }
+}
+
 
 # =============================================================================
 # PLANNING (pure)
@@ -1019,9 +1145,12 @@ function Add-MfaLabPlanStep {
 # Compares the tenant (-State, see Get-MfaLabTenantState) with the lab table and
 # the -Scenario, and lists every change needed to make them match. Pure: no Graph
 # calls, so the tests can check every decision.
-# Only tagged objects are ever in a step. Everything else that looks wrong is a
-# warning (reported, never changed).
-# Returns: Steps (in the order they must run) and Warnings.
+# Only tagged objects are ever in a step, with two exceptions: the SMS setting of
+# the authentication methods policy, and members of LAB-SMS-Methods that are not
+# lab users (removed; see $Script:LabGroups). Everything else that looks wrong is
+# a warning (reported, never changed).
+# Returns: Steps (in the order they must run), Warnings, and Stops (problems the
+# run must stop for before it changes anything).
 function Get-MfaLabPlan {
     [CmdletBinding()]
     [OutputType([pscustomobject])]
@@ -1033,6 +1162,7 @@ function Get-MfaLabPlan {
 
     $steps = [System.Collections.Generic.List[object]]::new()
     $warnings = [System.Collections.Generic.List[string]]::new()
+    $stops = [System.Collections.Generic.List[string]]::new()
     $table = @(Get-MfaLabUserTable -Domain $Domain)
     $isCa = $Scenario -eq 'ConditionalAccess'
 
@@ -1180,7 +1310,7 @@ function Get-MfaLabPlan {
             if ($State.GroupMembers.ContainsKey($groupId[$def.Name])) { $members = @($State.GroupMembers[$groupId[$def.Name]]) }
         }
 
-        $wanted = @($table | Where-Object { $_.Groups -contains $def.Name })
+        $wanted = if ($def.MembersFromPhone) { @($table | Where-Object { $_.Phone }) } else { @($table | Where-Object { $_.Groups -contains $def.Name }) }
         $wantedKeys = @($wanted | ForEach-Object { $_.Upn.ToLowerInvariant() })
         $memberIds = @()
         foreach ($m in $members) {
@@ -1196,7 +1326,17 @@ function Get-MfaLabPlan {
             else {
                 $label = [string](Get-MfaLabValue -InputObject $m -Path 'userPrincipalName')
                 if (-not $label) { $label = "$((Get-MfaLabValue -InputObject $m -Path '@odata.type') -replace '^#microsoft\.graph\.', '') $memberId" }
-                $warnings.Add("Group $($def.Name) has a member that is not a lab user: $label. It is reported only and never removed.")
+                if (-not $def.RemoveUntaggedMembers) {
+                    $warnings.Add("Group $($def.Name) has a member that is not a lab user: $label. It is reported only and never removed.")
+                }
+                elseif ($memberId -eq [string]$State.AdminId) {
+                    $stops.Add("The signed-in admin ($label) is a member of group $($def.Name), whose members can use SMS. The lab never changes the signed-in admin: remove the account from $($def.Name) yourself, then run again.")
+                }
+                else {
+                    Add-MfaLabPlanStep -Steps $steps -Phase GroupMembers -Action RemoveUntaggedGroupMember -Text "Remove $label from group $($def.Name) (not a lab user; members of this group can use SMS)" -Data @{
+                        Group = $def.Name; MemberId = $memberId; Label = $label
+                    }
+                }
             }
         }
         foreach ($row in $wanted) {
@@ -1206,6 +1346,25 @@ function Get-MfaLabPlan {
                 Add-MfaLabPlanStep -Steps $steps -Phase GroupMembers -Action AddGroupMember -DependsOnNew ($isNewUser[$key] -or $groupIsNew[$def.Name]) `
                     -Text "Add $($row.Upn) to group $($def.Name)" -Data @{ Group = $def.Name; Upn = $row.Upn }
             }
+        }
+    }
+
+    # --- SMS in the authentication methods policy (both scenarios) ----------
+    # One step, whatever differs; the step itself changes the targets first and
+    # turns SMS on only once they read back right (see Invoke-MfaLabStep).
+    $smsGroup = $Script:LabSms.Group
+    $smsGroupId = if ($groupIsNew[$smsGroup]) { '' } else { $groupId[$smsGroup] }
+    $smsDifferences = @(Get-MfaLabSmsDifference -Configuration $State.SmsConfiguration -GroupId $smsGroupId)
+    if ($smsDifferences.Count -gt 0) {
+        $knownGroups = @{}
+        foreach ($name in @($groupId.Keys)) { $knownGroups[$groupId[$name]] = $name }
+        $before = Format-MfaLabSmsState -Configuration $State.SmsConfiguration -GroupName $knownGroups
+        $wantedSms = Get-MfaLabSmsTargetBody -GroupId 'lab-sms-group'
+        $wantedSms.state = 'enabled'
+        $after = Format-MfaLabSmsState -Configuration $wantedSms -GroupName @{ 'lab-sms-group' = $smsGroup }
+        Add-MfaLabPlanStep -Steps $steps -Phase MethodsPolicy -Action SetSmsMethod -DependsOnNew $groupIsNew[$smsGroup] `
+            -Text "Set SMS (authentication methods policy): $before -> $after" -Data @{
+            Group = $smsGroup; Before = $before; After = $after; Differences = $smsDifferences
         }
     }
 
@@ -1304,6 +1463,7 @@ function Get-MfaLabPlan {
     return [pscustomobject]@{
         Steps    = @($ordered)
         Warnings = $warnings.ToArray()
+        Stops    = $stops.ToArray()
     }
 }
 
@@ -1352,6 +1512,22 @@ function Get-MfaLabUserList {
     }
 }
 
+# The SMS entry of the tenant's authentication methods policy (state,
+# includeTargets, excludeTargets, ...). Read with the policy itself, which
+# expands its method configurations on GET. Throws when there is no SMS entry.
+function Get-MfaLabSmsConfiguration {
+    [CmdletBinding()]
+    param()
+
+    $policy = Invoke-MfaLabGraphRequest -Method GET -Uri $Script:LabSms.PolicyUri
+    $sms = @(Get-MfaLabList -InputObject $policy -Path 'authenticationMethodConfigurations' |
+            Where-Object { [string](Get-MfaLabValue -InputObject $_ -Path '@odata.type') -eq $Script:LabSms.ODataType }) | Select-Object -First 1
+    if ($null -eq $sms) {
+        throw "Graph returned no SMS entry ($($Script:LabSms.ODataType)) in the authentication methods policy."
+    }
+    return $sms
+}
+
 # Reads what the planner needs. Only tagged users are read in detail.
 #   -User    : every user (from Get-MfaLabUserList)
 #   -AdminId : the signed-in admin's ID
@@ -1377,6 +1553,7 @@ function Get-MfaLabTenantState {
         GroupMembers            = @{}
         NamedLocations          = @()
         CaPolicies              = @()
+        SmsConfiguration        = $null
     }
 
     # Tagged users that are in the table: per-user MFA, methods, role assignments.
@@ -1413,6 +1590,9 @@ function Get-MfaLabTenantState {
             Where-Object { Test-MfaLabTaggedName -Name ([string]$_['displayName']) })
     $state.CaPolicies = @(Invoke-MfaLabGraphRequest -Method GET -Uri 'v1.0/identity/conditionalAccess/policies')
 
+    # SMS in the authentication methods policy (the only method the lab sets).
+    $state.SmsConfiguration = Get-MfaLabSmsConfiguration
+
     return $state
 }
 
@@ -1440,9 +1620,39 @@ function Get-MfaLabMappedId {
     return [string]$Map[$lookup]
 }
 
+# Reads SMS back after a change until it is as the lab wants it: at most
+# $Script:LabSms.ReadBackAttempts reads, ReadBackWaitSeconds apart. -Check:
+#   Targets  includeTargets and excludeTargets only (after the first change)
+#   All      state too (after SMS is turned on)
+# Throws when it still differs, so the caller stops there.
+function Wait-MfaLabSmsConfiguration {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][string]$GroupId,
+        [Parameter(Mandatory)][ValidateSet('Targets', 'All')][string]$Check,
+        [hashtable]$GroupName = @{}
+    )
+
+    $configuration = $null
+    $differences = @()
+    for ($attempt = 1; $attempt -le $Script:LabSms.ReadBackAttempts; $attempt++) {
+        $configuration = Get-MfaLabSmsConfiguration
+        $differences = @(Get-MfaLabSmsDifference -Configuration $configuration -GroupId $GroupId |
+                Where-Object { $Check -eq 'All' -or $_ -ne 'state' })
+        if ($differences.Count -eq 0) { return }
+        if ($attempt -lt $Script:LabSms.ReadBackAttempts) {
+            Write-MfaLabLog -Level Detail -Message "SMS read back ($attempt of $($Script:LabSms.ReadBackAttempts)) still differs in $($differences -join ', '). Reading again in $($Script:LabSms.ReadBackWaitSeconds) s."
+            Start-Sleep -Seconds $Script:LabSms.ReadBackWaitSeconds
+        }
+    }
+    throw "SMS read back after the change is not as the lab wants it ($($differences -join ', ') differ). Graph shows: $(Format-MfaLabSmsState -Configuration $configuration -GroupName $GroupName)."
+}
+
 # Carries out ONE planned step. -Ids holds the run's ID map:
 #   Users (UPN lower case -> ID), Groups (name -> ID), Locations (name -> ID),
-#   Policies (IDs of LAB- policies the planner may delete).
+#   Policies (IDs of LAB- policies the planner may delete), AdminId (the
+#   signed-in admin), SmsGroupMembers (IDs of the LAB-SMS-Methods members read
+#   in this run).
 # Objects created here are added to the map for the steps after them.
 function Invoke-MfaLabStep {
     [CmdletBinding()]
@@ -1524,6 +1734,54 @@ function Invoke-MfaLabStep {
             $groupId = Get-MfaLabMappedId -Map $Ids.Groups -Key $d.Group -Kind group
             $userId = Get-MfaLabMappedId -Map $Ids.Users -Key $d.Upn -Kind user
             $null = Invoke-MfaLabGraphRequest -Method DELETE -Uri "v1.0/groups/$groupId/members/$userId/`$ref"
+        }
+        'RemoveUntaggedGroupMember' {
+            # The one write that reaches an object that is not a lab object: an
+            # untagged member of LAB-SMS-Methods (members can use SMS). Only that
+            # group, only a member read in this run, never the signed-in admin.
+            # DELETE .../members/{id}/$ref removes the membership only.
+            if ($d.Group -cne $Script:LabSms.Group) {
+                throw "Refusing to remove '$($d.Label)' from group '$($d.Group)': non-lab members are removed only from $($Script:LabSms.Group)."
+            }
+            if (-not $Ids['AdminId'] -or -not $d.MemberId -or $d.MemberId -eq [string]$Ids['AdminId']) {
+                throw "Refusing to remove '$($d.Label)' from group $($d.Group): the lab never changes the signed-in admin."
+            }
+            if ($d.MemberId -notin @($Ids['SmsGroupMembers'])) {
+                throw "Refusing to remove '$($d.Label)' from group $($d.Group): it was not read as a member of the group in this run."
+            }
+            $groupId = Get-MfaLabMappedId -Map $Ids.Groups -Key $d.Group -Kind group
+            $null = Invoke-MfaLabGraphRequest -Method DELETE -Uri "v1.0/groups/$groupId/members/$($d.MemberId)/`$ref"
+        }
+        'SetSmsMethod' {
+            # SMS in the authentication methods policy, in two guarded changes:
+            #   1. the targets (LAB-SMS-Methods only, SMS sign-in off, no
+            #      exclusions) while the state stays as it is, then read back: a
+            #      mismatch stops the run HERE, before SMS is turned on;
+            #   2. state enabled, then read back.
+            # Each body holds only what it changes (Graph keeps the rest, e.g.
+            # telecomProviderSettings). No other method configuration is touched.
+            if ($d.Group -cne $Script:LabSms.Group) {
+                throw "Refusing to set SMS for group '$($d.Group)': the lab turns SMS on for $($Script:LabSms.Group) only."
+            }
+            $smsGroupId = Get-MfaLabMappedId -Map $Ids.Groups -Key $d.Group -Kind group
+            $names = @{ $smsGroupId = $d.Group }
+            $differences = @(Get-MfaLabSmsDifference -Configuration (Get-MfaLabSmsConfiguration) -GroupId $smsGroupId)
+            if ($differences -contains 'includeTargets' -or $differences -contains 'excludeTargets') {
+                # TODO-VERIFY: "Update smsAuthenticationMethodConfiguration" (v1.0
+                # and beta, checked 2026-12-16) lists only excludeTargets, state and
+                # telecomProviderSettings as properties to update. It does not list
+                # includeTargets; the FIDO2, Microsoft Authenticator and Temporary
+                # Access Pass update pages do. The read-back below proves whether
+                # Graph applied it; if not, the run stops before SMS is turned on
+                # and shows the admin center steps instead.
+                $null = Invoke-MfaLabGraphRequest -Method PATCH -Uri $Script:LabSms.Uri -Body (Get-MfaLabSmsTargetBody -GroupId $smsGroupId)
+                Wait-MfaLabSmsConfiguration -GroupId $smsGroupId -Check Targets -GroupName $names
+                Write-MfaLabLog -Level Detail -Message "SMS targets read back: $($d.Group) only, SMS sign-in off, no exclusions."
+            }
+            if ($differences -contains 'state') {
+                $null = Invoke-MfaLabGraphRequest -Method PATCH -Uri $Script:LabSms.Uri -Body @{ '@odata.type' = $Script:LabSms.ODataType; state = 'enabled' }
+            }
+            Wait-MfaLabSmsConfiguration -GroupId $smsGroupId -Check All -GroupName $names
         }
         'CreateNamedLocation' {
             $created = Invoke-MfaLabGraphRequest -Method POST -Uri 'v1.0/identity/conditionalAccess/namedLocations' -Body (Get-MfaLabNamedLocationBody)
@@ -1629,8 +1887,8 @@ function Show-MfaLabPlan {
     $titles = @{
         SecurityDefaultsOff = 'Security Defaults'; PolicyDelete = 'Conditional Access policies (delete)'
         Users = 'Users'; PerUserMfa = 'Per-user MFA'; Methods = 'Authentication methods'; Roles = 'Directory roles'
-        Groups = 'Groups'; GroupMembers = 'Group members'; Location = 'Named location'; PolicyCreate = 'Conditional Access policies (create)'
-        SecurityDefaultsOn = 'Security Defaults'
+        Groups = 'Groups'; GroupMembers = 'Group members'; MethodsPolicy = 'Authentication methods policy (tenant-wide)'
+        Location = 'Named location'; PolicyCreate = 'Conditional Access policies (create)'; SecurityDefaultsOn = 'Security Defaults'
     }
     Write-Host ''
     Write-Host "PLANNED CHANGES in $Domain - scenario $Scenario - $($Plan.Steps.Count) change(s)" -ForegroundColor Cyan
@@ -1645,6 +1903,30 @@ function Show-MfaLabPlan {
         Write-Host ('    {0,3}. {1}' -f $number, $step.Text)
     }
     Write-Host ''
+}
+
+# What to do when the SMS change fails (Graph refused it, or it did not read
+# back as planned): the same change in the Microsoft Entra admin center. Steps
+# worded as on Microsoft Learn, "Authentication methods in Microsoft Entra ID - SMS"
+# (checked 2026-12-16).
+function Write-MfaLabSmsFallback {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][string]$Domain)
+
+    $group = $Script:LabSms.Group
+    Write-MfaLabLog -Level Error -Message "SMS was not set as planned. Make this one change in the Microsoft Entra admin center instead, signed in to $Domain as at least an Authentication Policy Administrator:"
+    foreach ($line in @(
+            '  1. Browse to Entra ID > Authentication methods > Policies.'
+            '  2. From the list of available authentication methods, select SMS.'
+            '  3. Select Enable.'
+            "  4. Under Target, choose Select users and add ONLY the group $group. Remove any other target (All users included)."
+            "  5. Don't select Enable first factor sign-in."
+            '  6. Select Save.'
+            "  7. Check that Enable and Target shows only $group."
+            '  8. Run Reset-MfaLab.ps1 -WhatIf: it should no longer list an SMS change. If it still does, that line shows what differs (for example an exclusion; the lab wants none).'
+        )) {
+        Write-MfaLabLog -Message $line
+    }
 }
 
 
@@ -1739,6 +2021,11 @@ function Invoke-MfaLabCore {
     }
     $plan = Get-MfaLabPlan -State $state -Scenario $Scenario -Domain $domain
     foreach ($warning in $plan.Warnings) { Write-MfaLabLog -Level Warning -Message $warning }
+    if ($plan.Stops.Count -gt 0) {
+        foreach ($problem in $plan.Stops) { Write-MfaLabLog -Level Error -Message $problem }
+        Write-MfaLabLog -Level Error -Message 'Stopped. Nothing was changed.'
+        return 1
+    }
 
     if ($plan.Steps.Count -eq 0) {
         Write-MfaLabLog -Level Success -Message "Nothing to change: the lab already matches the lab table and the $Scenario scenario."
@@ -1750,25 +2037,41 @@ function Invoke-MfaLabCore {
     foreach ($step in $plan.Steps) { $number++; Write-MfaLabLog -Level Detail -Message ('Planned {0}. {1}' -f $number, $step.Text) }
     Write-MfaLabLog -Message "$($plan.Steps.Count) change(s) planned for scenario $Scenario."
 
+    # Tenant-wide changes get a loud warning: Security Defaults and SMS.
+    $bannerLines = [System.Collections.Generic.List[string]]::new()
     $sdStep = @($plan.Steps | Where-Object { $_.Action -eq 'SetSecurityDefaults' }) | Select-Object -First 1
     if ($null -ne $sdStep) {
         if ($sdStep.Data.Enabled) {
-            Show-MfaLabBanner -Line @(
-                "THIS RUN TURNS SECURITY DEFAULTS ON FOR THE WHOLE TENANT $domain."
-                'Every user, your admin account included, must then register for MFA'
-                '(Microsoft Authenticator), and admins must use MFA at every sign-in.'
-                'The lab''s Conditional Access policies are deleted first.'
-            )
+            $bannerLines.AddRange([string[]]@(
+                    "THIS RUN TURNS SECURITY DEFAULTS ON FOR THE WHOLE TENANT $domain."
+                    'Every user, your admin account included, must then register for MFA'
+                    '(Microsoft Authenticator), and admins must use MFA at every sign-in.'
+                    'The lab''s Conditional Access policies are deleted first.'
+                ))
         }
         else {
-            Show-MfaLabBanner -Line @(
-                "THIS RUN TURNS SECURITY DEFAULTS OFF FOR THE WHOLE TENANT $domain."
-                'Security Defaults then no longer requires MFA for ANY account, your admin'
-                'account included. Only the lab''s two Conditional Access policies (for'
-                'their lab group members) will require MFA. Lab tenant only.'
-            )
+            $bannerLines.AddRange([string[]]@(
+                    "THIS RUN TURNS SECURITY DEFAULTS OFF FOR THE WHOLE TENANT $domain."
+                    'Security Defaults then no longer requires MFA for ANY account, your admin'
+                    'account included. Only the lab''s two Conditional Access policies (for'
+                    'their lab group members) will require MFA. Lab tenant only.'
+                ))
         }
     }
+    $smsStep = @($plan.Steps | Where-Object { $_.Action -eq 'SetSmsMethod' }) | Select-Object -First 1
+    if ($null -ne $smsStep) {
+        if ($bannerLines.Count -gt 0) { $bannerLines.Add('') }
+        $bannerLines.AddRange([string[]]@(
+                "THIS RUN CHANGES SMS FOR THE WHOLE TENANT $domain"
+                '(Authentication methods policy > SMS):'
+                "  Before: $($smsStep.Data.Before)"
+                "  After:  $($smsStep.Data.After)"
+                "Only members of $($Script:LabSms.Group) (the lab users with a phone) can"
+                'then use SMS, as an MFA method only (not to sign in without a password).'
+                'No other authentication method is changed.'
+            ))
+    }
+    if ($bannerLines.Count -gt 0) { Show-MfaLabBanner -Line $bannerLines.ToArray() }
 
     # --- 7. Dry run, or the typed confirmation ------------------------------
     if ($WhatIfPreference) {
@@ -1782,11 +2085,14 @@ function Invoke-MfaLabCore {
     Write-MfaLabLog -Level Success -Message "Typed confirmation matched $domain."
 
     # --- 8. Apply, in order; stop at the first failure ---------------------
-    $ids = @{ Users = @{}; Groups = @{}; Locations = @{}; Policies = @() }
+    $ids = @{ Users = @{}; Groups = @{}; Locations = @{}; Policies = @(); AdminId = $adminId; SmsGroupMembers = @() }
     foreach ($u in @(Get-MfaLabTaggedUser -User $state.Users -AdminId $adminId)) { $ids.Users[([string]$u['userPrincipalName']).ToLowerInvariant()] = [string]$u['id'] }
     foreach ($def in $Script:LabGroups) {
         $same = @(Get-MfaLabNamedObject -InputObject @($state.Groups) -Name $def.Name)
         if ($same.Count -gt 0) { $ids.Groups[$def.Name] = [string]$same[0]['id'] }
+    }
+    if ($ids.Groups.ContainsKey($Script:LabSms.Group) -and $state.GroupMembers.ContainsKey($ids.Groups[$Script:LabSms.Group])) {
+        $ids.SmsGroupMembers = @($state.GroupMembers[$ids.Groups[$Script:LabSms.Group]] | ForEach-Object { [string](Get-MfaLabValue -InputObject $_ -Path 'id') })
     }
     $location = @(Get-MfaLabNamedObject -InputObject @($state.NamedLocations) -Name $Script:LabLocation.Name |
             Where-Object { [string]$_['@odata.type'] -eq '#microsoft.graph.ipNamedLocation' }) | Select-Object -First 1
@@ -1804,6 +2110,7 @@ function Invoke-MfaLabCore {
         }
         catch {
             Write-MfaLabLog -Level Error -Message ('[{0}/{1}] FAILED: {2}: {3}' -f $number, $plan.Steps.Count, $step.Text, $_.Exception.Message)
+            if ($step.Action -eq 'SetSmsMethod') { Write-MfaLabSmsFallback -Domain $domain }
             Write-MfaLabLog -Level Error -Message "Stopped at change $number of $($plan.Steps.Count): changes 1 to $($number - 1) were made, nothing after this one was tried. Fix the cause, then run Reset-MfaLab.ps1 (safe to run again)."
             return 2
         }
