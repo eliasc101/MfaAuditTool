@@ -1,8 +1,8 @@
 ﻿<#
 .SYNOPSIS
     MFA Audit Tool
-    Version 1.0.0
-    2026-12-14
+    Version 1.1.0
+    2026-12-16
     Author: Elias Karam
     Academic project — lab use only.
 
@@ -50,7 +50,7 @@ $ErrorActionPreference = 'Stop'
 # =============================================================================
 
 # Keep in sync with "Version" in the header of every file of this tool.
-$Script:ToolVersion = '1.0.0'
+$Script:ToolVersion = '1.1.0'
 
 # -----------------------------------------------------------------------------
 # Microsoft Graph permissions (delegated scopes) asked for at sign-in, per mode.
@@ -81,6 +81,11 @@ $Script:ToolVersion = '1.0.0'
 #       https://learn.microsoft.com/graph/api/identitysecuritydefaultsenforcementpolicy-get?view=graph-rest-1.0
 #       GET /identity/conditionalAccess/policies
 #       https://learn.microsoft.com/graph/api/conditionalaccessroot-list-policies?view=graph-rest-1.0
+#       GET /policies/authenticationMethodsPolicy (version 1.1.0). The page lists
+#       Policy.Read.AuthenticationMethod as least privileged and Policy.Read.All
+#       among the higher ones (checked 2026-12-16). The tool already holds
+#       Policy.Read.All for the reads above, so it asks for no new scope.
+#       https://learn.microsoft.com/graph/api/authenticationmethodspolicy-get?view=graph-rest-1.0
 #   GroupMember.Read.All
 #       POST /users/{id}/checkMemberGroups. The page lists "User.ReadBasic.All and
 #       GroupMember.Read.All" as least privileged; this tool already holds
@@ -154,13 +159,14 @@ $Script:RequiredRoleSets = @{
 $Script:RequiredRoleSets.EnforceAll = $Script:RequiredRoleSets.EnforceUser
 
 # -----------------------------------------------------------------------------
-# Authentication methods that count as MFA (IsRegistered = at least one).
-# Key = the method's Graph type (without "#microsoft.graph."); value = the name
-# shown in the MfaMethods column. To change which methods count, add or remove
-# a line here; nothing else needs editing.
-# NOT counted on purpose: passwordAuthenticationMethod,
+# Authentication methods that count as MFA. Key = the method's Graph type
+# (without "#microsoft.graph."); value = the name shown in the MfaMethods column.
+# A registered method of these types counts toward IsRegistered only when the
+# Authentication methods policy lets the user use it (see the next block).
+# NOT counted on purpose ($Script:NonMfaMethodTypes): passwordAuthenticationMethod,
 # emailAuthenticationMethod (password reset only) and
-# temporaryAccessPassAuthenticationMethod.
+# temporaryAccessPassAuthenticationMethod. Any other type is unknown to the tool
+# (see $Script:MethodReviewFlag.UnknownType).
 # -----------------------------------------------------------------------------
 $Script:MfaCapableMethodTypes = [ordered]@{
     microsoftAuthenticatorAuthenticationMethod  = 'Microsoft Authenticator'
@@ -170,6 +176,77 @@ $Script:MfaCapableMethodTypes = [ordered]@{
     windowsHelloForBusinessAuthenticationMethod = 'Windows Hello for Business'
     platformCredentialAuthenticationMethod      = 'Platform credential (macOS)'
 }
+$Script:NonMfaMethodTypes = @(
+    'passwordAuthenticationMethod'
+    'emailAuthenticationMethod'
+    'temporaryAccessPassAuthenticationMethod'
+)
+
+# -----------------------------------------------------------------------------
+# What "registered" means (version 1.1.0): IsRegistered = the user has at least
+# one registered MFA method that the tenant's Authentication methods policy
+# lets them USE. A method's setting ("configuration") allows a user when:
+#   - its state is enabled, and
+#   - its includeTargets has all_users, the user, or a group the user is in, and
+#   - its excludeTargets has none of these.
+# The policy is read once per tenant read (Report, and the before/after reads
+# of EnforceUser and EnforceAll):
+#   GET /policies/authenticationMethodsPolicy - authenticationMethodConfigurations
+#   are "Automatically expanded on GET". Pages checked 2026-12-16:
+#   https://learn.microsoft.com/graph/api/authenticationmethodspolicy-get?view=graph-rest-1.0
+#   https://learn.microsoft.com/graph/api/resources/authenticationmethodspolicy?view=graph-rest-1.0
+#   https://learn.microsoft.com/graph/api/resources/authenticationmethodconfiguration?view=graph-rest-1.0
+#   https://learn.microsoft.com/graph/api/resources/authenticationmethodtarget?view=graph-rest-1.0
+#
+# Which settings (their @odata.type without "#microsoft.graph.") govern each
+# registered method type. An empty list means the policy has no setting for the
+# method (Windows Hello for Business, platform credential), so the policy cannot
+# turn it off: always usable. A method counts when ANY of its settings allows it.
+#   softwareOath: "If users register Microsoft Authenticator only for OTP code
+#   using the I want to use a different authenticator app wizard, it's needed to
+#   enable Third-party software OATH tokens policy."
+#   https://learn.microsoft.com/entra/identity/authentication/how-to-authentication-methods-manage
+# -----------------------------------------------------------------------------
+$Script:MethodsPolicyUri = 'v1.0/policies/authenticationMethodsPolicy'
+$Script:MethodConfigurationTypes = @{
+    microsoftAuthenticatorAuthenticationMethod  = @('microsoftAuthenticatorAuthenticationMethodConfiguration')
+    fido2AuthenticationMethod                   = @('fido2AuthenticationMethodConfiguration')
+    softwareOathAuthenticationMethod            = @('softwareOathAuthenticationMethodConfiguration')
+    windowsHelloForBusinessAuthenticationMethod = @()
+    platformCredentialAuthenticationMethod      = @()
+}
+
+# Phones are mapped by their phoneType (mobile, alternateMobile or office):
+# https://learn.microsoft.com/graph/api/resources/phoneauthenticationmethod?view=graph-rest-1.0
+#   mobile           text (SMS) or call (Voice)
+#   alternateMobile  SMS or Voice; flagged when only SMS allows it
+#   office           call (Voice) only
+$Script:PhoneTypeConfigurations = @{
+    mobile          = @('smsAuthenticationMethodConfiguration', 'voiceAuthenticationMethodConfiguration')
+    alternateMobile = @('smsAuthenticationMethodConfiguration', 'voiceAuthenticationMethodConfiguration')
+    office          = @('voiceAuthenticationMethodConfiguration')
+}
+
+# Only this policyMigrationState means the legacy MFA and SSPR policies are
+# ignored. preMigration and migrationInProgress: "legacy policies are respected",
+# so a method this policy disables may still work through them.
+$Script:MethodsPolicyMigrationComplete = 'migrationComplete'
+
+# ReviewFlag texts for method usability. The tool never guesses silently: when
+# it cannot tell whether a method is usable, it counts the method (so the user
+# is not under-reported) and flags the user (so it is not silently over-reported).
+$Script:MethodReviewFlag = @{
+    UnknownType      = 'Unknown authentication method type – check method usability manually'
+    NoSetting        = 'Method setting missing from the authentication methods policy – check method usability manually'
+    AlternateSmsOnly = 'Alternate mobile phone counted through SMS only – check method usability manually'
+    Migration        = 'Authentication methods policy migration incomplete – check method usability manually'
+}
+
+# Microsoft retires Microsoft-provided SMS and voice authentication on this date
+# (2027-07-01 for Global Administrators and external users). From this date
+# Summary.txt warns about users whose only usable MFA method is a phone.
+# https://learn.microsoft.com/entra/identity/authentication/concept-sms-voice-retirement
+$Script:PhoneRetirementDate = [datetime]::new(2027, 2, 1)
 
 # The four verdicts, in the order the summary lists them.
 $Script:Verdicts = @('Protected', 'Enforced, not registered', 'Registered, not enforced', 'Unprotected')
@@ -980,22 +1057,192 @@ function Get-MfaCaCoverage {
     }
 }
 
-# Sorts a user's registered authentication methods into MFA-capable or not
-# (see $Script:MfaCapableMethodTypes). -MethodType takes the @odata.type values.
+# Turns the Graph reply of GET /policies/authenticationMethodsPolicy into what
+# Get-MfaMethodSummary needs. Pure. Returns:
+#   MigrationState  policyMigrationState as Graph gives it
+#   Configurations  method settings by type (without "#microsoft.graph.")
+#   GroupIds        groups that the ENABLED settings the tool uses include or
+#                   exclude (all_users is not a group ID and is left out)
+# A reply without any method setting stops the run: without the policy the
+# tool cannot tell which registered methods users may use.
+function ConvertTo-MfaMethodsPolicy {
+    [CmdletBinding()]
+    [OutputType([pscustomobject])]
+    param([AllowNull()][object]$Policy)
+
+    $configurations = @{}
+    foreach ($configuration in @(Get-MfaList -InputObject $Policy -Path 'authenticationMethodConfigurations')) {
+        $type = ''
+        if ($configuration -is [System.Collections.IDictionary] -and $configuration.Contains('@odata.type')) {
+            $type = [string]$configuration['@odata.type'] -replace '^#microsoft\.graph\.', ''
+        }
+        if ($type) { $configurations[$type] = $configuration }
+    }
+    if ($configurations.Count -eq 0) {
+        throw 'Graph returned no authentication method settings in the authentication methods policy (GET policies/authenticationMethodsPolicy). The tool cannot tell which registered methods users may use, so it stops. Nothing was changed.'
+    }
+
+    # Settings the tool consults, so group lookups are only made where they matter.
+    $usedTypes = @($Script:MethodConfigurationTypes.Values | ForEach-Object { $_ }) +
+    @($Script:PhoneTypeConfigurations.Values | ForEach-Object { $_ })
+    $groupIds = [System.Collections.Generic.List[string]]::new()
+    foreach ($type in ($usedTypes | Select-Object -Unique)) {
+        if (-not $configurations.ContainsKey($type)) { continue }
+        $configuration = $configurations[$type]
+        if ([string](Get-MfaValue -InputObject $configuration -Path 'state') -ne 'enabled') { continue }
+        foreach ($listName in 'includeTargets', 'excludeTargets') {
+            foreach ($target in @(Get-MfaList -InputObject $configuration -Path $listName)) {
+                $id = [string](Get-MfaValue -InputObject $target -Path 'id')
+                if ($id -and $id -ne 'all_users' -and [string](Get-MfaValue -InputObject $target -Path 'targetType') -eq 'group' -and -not $groupIds.Contains($id)) {
+                    $groupIds.Add($id)
+                }
+            }
+        }
+    }
+
+    return [pscustomobject]@{
+        MigrationState = [string](Get-MfaValue -InputObject $Policy -Path 'policyMigrationState')
+        Configurations = $configurations
+        GroupIds       = $groupIds.ToArray()
+    }
+}
+
+# True when ONE method setting of the authentication methods policy lets the
+# user use its method: state enabled, the user included (all_users, the user's
+# own ID or a group the user is in) and not excluded. Exclusion always wins.
+# -GroupId: the groups the user is in (from checkMemberGroups). Pure.
+function Test-MfaMethodEnabledForUser {
+    [CmdletBinding()]
+    [OutputType([bool])]
+    param(
+        [Parameter(Mandatory)][object]$Configuration,
+        [Parameter(Mandatory)][string]$UserId,
+        [AllowEmptyCollection()][string[]]$GroupId = @()
+    )
+
+    if ([string](Get-MfaValue -InputObject $Configuration -Path 'state') -ne 'enabled') { return $false }
+
+    $included = $false
+    foreach ($target in @(Get-MfaList -InputObject $Configuration -Path 'includeTargets')) {
+        $id = [string](Get-MfaValue -InputObject $target -Path 'id')
+        if ($id -eq 'all_users' -or $id -eq $UserId -or $id -in $GroupId) { $included = $true }
+    }
+    if (-not $included) { return $false }
+
+    foreach ($target in @(Get-MfaList -InputObject $Configuration -Path 'excludeTargets')) {
+        $id = [string](Get-MfaValue -InputObject $target -Path 'id')
+        if ($id -eq 'all_users' -or $id -eq $UserId -or $id -in $GroupId) { return $false }
+    }
+    return $true
+}
+
+# Sorts a user's registered authentication methods (see the SETTINGS blocks on
+# methods). Pure. -Method takes objects with Type (the @odata.type) and
+# PhoneType (phones only); -MethodsPolicy is the output of ConvertTo-MfaMethodsPolicy;
+# -GroupId the groups the user is in. Returns:
+#   IsRegistered        at least one MFA method the policy lets the user use
+#   MfaMethods          every registered MFA method, usable or not (as in 1.0.0)
+#   UsableMfaMethods    the ones that count toward IsRegistered
+#   UnusableMfaMethods  the ones the policy disables for this user
+#   OnlyDisabled        registered MFA methods, but the policy disables them all
+#   ReviewFlags         method-usability flags for the ReviewFlag column
+#   Warnings            one line per method whose usability the tool cannot tell
 function Get-MfaMethodSummary {
     [CmdletBinding()]
     [OutputType([pscustomobject])]
-    param([AllowEmptyCollection()][string[]]$MethodType = @())
+    param(
+        [AllowEmptyCollection()][object[]]$Method = @(),
+        [Parameter(Mandatory)][object]$MethodsPolicy,
+        [Parameter(Mandatory)][string]$UserId,
+        [AllowEmptyCollection()][string[]]$GroupId = @()
+    )
 
-    $names = foreach ($type in $MethodType) {
-        $shortType = $type -replace '^#microsoft\.graph\.', ''
-        if ($Script:MfaCapableMethodTypes.Contains($shortType)) { $Script:MfaCapableMethodTypes[$shortType] }
+    $all = [System.Collections.Generic.List[string]]::new()
+    $usable = [System.Collections.Generic.List[string]]::new()
+    $unusable = [System.Collections.Generic.List[string]]::new()
+    $flags = [System.Collections.Generic.List[string]]::new()
+    $warnings = [System.Collections.Generic.List[string]]::new()
+    $configurations = $MethodsPolicy.Configurations
+
+    foreach ($m in $Method) {
+        $type = [string](Get-MfaValue -InputObject $m -Path 'Type') -replace '^#microsoft\.graph\.', ''
+        if ($type -in $Script:NonMfaMethodTypes) { continue }
+
+        # Work out the name to show and the settings that govern the method.
+        $settingTypes = $null
+        $phoneType = ''
+        if ($type -eq 'phoneAuthenticationMethod') {
+            $phoneType = [string](Get-MfaValue -InputObject $m -Path 'PhoneType')
+            $listName = $Script:MfaCapableMethodTypes[$type]
+            $detailName = "Phone ($(if ($phoneType) { $phoneType } else { 'no phoneType' }))"
+            if ($phoneType -and $Script:PhoneTypeConfigurations.ContainsKey($phoneType)) {
+                $settingTypes = @($Script:PhoneTypeConfigurations[$phoneType])
+            }
+        }
+        elseif ($Script:MethodConfigurationTypes.ContainsKey($type)) {
+            $listName = $Script:MfaCapableMethodTypes[$type]
+            $detailName = $listName
+            $settingTypes = @($Script:MethodConfigurationTypes[$type])
+        }
+        else {
+            $listName = "$(if ($type) { $type } else { '(no type)' }) (unknown type)"
+            $detailName = $listName
+        }
+        if (-not $all.Contains($listName)) { $all.Add($listName) }
+
+        # Unknown type (or a phone with an unknown phoneType): counted, flagged.
+        if ($null -eq $settingTypes) {
+            if (-not $usable.Contains($detailName)) { $usable.Add($detailName) }
+            if (-not $flags.Contains($Script:MethodReviewFlag.UnknownType)) { $flags.Add($Script:MethodReviewFlag.UnknownType) }
+            $warnings.Add("$detailName is not a method type the tool knows. Counted as usable; check it in the Entra admin center.")
+            continue
+        }
+
+        # No setting in the policy can turn it off: always usable.
+        if ($settingTypes.Count -eq 0) {
+            if (-not $usable.Contains($detailName)) { $usable.Add($detailName) }
+            continue
+        }
+
+        $allowedBy = @(foreach ($settingType in $settingTypes) {
+                if ($configurations.ContainsKey($settingType) -and
+                    (Test-MfaMethodEnabledForUser -Configuration $configurations[$settingType] -UserId $UserId -GroupId $GroupId)) {
+                    $settingType
+                }
+            })
+        $missing = @($settingTypes | Where-Object { -not $configurations.ContainsKey($_) })
+
+        if ($allowedBy.Count -gt 0) {
+            if (-not $usable.Contains($detailName)) { $usable.Add($detailName) }
+            if ($phoneType -eq 'alternateMobile' -and $allowedBy -notcontains 'voiceAuthenticationMethodConfiguration') {
+                if (-not $flags.Contains($Script:MethodReviewFlag.AlternateSmsOnly)) { $flags.Add($Script:MethodReviewFlag.AlternateSmsOnly) }
+            }
+        }
+        elseif ($missing.Count -gt 0) {
+            # The policy has no setting the tool expected: it cannot tell. Counted, flagged.
+            if (-not $usable.Contains($detailName)) { $usable.Add($detailName) }
+            if (-not $flags.Contains($Script:MethodReviewFlag.NoSetting)) { $flags.Add($Script:MethodReviewFlag.NoSetting) }
+            $warnings.Add("The authentication methods policy has no $($missing -join ' / ') setting for $detailName. Counted as usable; check it in the Entra admin center.")
+        }
+        else {
+            if (-not $unusable.Contains($detailName)) { $unusable.Add($detailName) }
+        }
     }
-    $names = @($names | Select-Object -Unique)
+
+    $onlyDisabled = $usable.Count -eq 0 -and $unusable.Count -gt 0
+    if ($onlyDisabled -and $MethodsPolicy.MigrationState -ne $Script:MethodsPolicyMigrationComplete) {
+        # The legacy MFA/SSPR policies may still allow what this policy disables.
+        $flags.Add($Script:MethodReviewFlag.Migration)
+    }
 
     return [pscustomobject]@{
-        IsRegistered = $names.Count -gt 0
-        MfaMethods   = $names -join ', '
+        IsRegistered       = $usable.Count -gt 0
+        MfaMethods         = $all -join ', '
+        UsableMfaMethods   = $usable -join ', '
+        UnusableMfaMethods = $unusable -join ', '
+        OnlyDisabled       = $onlyDisabled
+        ReviewFlags        = $flags.ToArray()
+        Warnings           = $warnings.ToArray()
     }
 }
 
@@ -1087,34 +1334,55 @@ function ConvertTo-MfaReportRow {
         [Parameter(Mandatory)][object]$Verdict
     )
 
+    # ReviewFlag: the verdict's flag first, then the method-usability flags.
+    $reviewFlags = @(
+        if ($Verdict.ReviewFlag) { $Verdict.ReviewFlag }
+        Get-MfaList -InputObject $Methods -Path 'ReviewFlags'
+    )
+
     # The column order here is the column order of MfaReport.csv.
     return [pscustomobject]@{
-        UserPrincipalName = [string](Get-MfaValue -InputObject $User -Path 'userPrincipalName')
-        DisplayName       = [string](Get-MfaValue -InputObject $User -Path 'displayName')
-        UserId            = [string](Get-MfaValue -InputObject $User -Path 'id')
-        AccountEnabled    = (Get-MfaValue -InputObject $User -Path 'accountEnabled') -eq $true
-        UserType          = [string](Get-MfaValue -InputObject $User -Path 'userType')
-        InScope           = $Scope.InScope
-        OutOfScopeReason  = $Scope.OutOfScopeReason
-        PerUserMfaState   = $PerUserMfaState
-        MfaMethods        = $Methods.MfaMethods
-        IsRegistered      = $Methods.IsRegistered
-        SecurityDefaults  = if ($SecurityDefaultsEnabled) { 'On' } else { 'Off' }
-        CaCoverage        = $CaResult.Coverage
-        CaPolicies        = $CaResult.PolicyNames -join '; '
-        EnforcedBy        = $Verdict.EnforcedBy
-        Verdict           = $Verdict.Verdict
-        ReviewFlag        = $Verdict.ReviewFlag
+        UserPrincipalName  = [string](Get-MfaValue -InputObject $User -Path 'userPrincipalName')
+        DisplayName        = [string](Get-MfaValue -InputObject $User -Path 'displayName')
+        UserId             = [string](Get-MfaValue -InputObject $User -Path 'id')
+        AccountEnabled     = (Get-MfaValue -InputObject $User -Path 'accountEnabled') -eq $true
+        UserType           = [string](Get-MfaValue -InputObject $User -Path 'userType')
+        InScope            = $Scope.InScope
+        OutOfScopeReason   = $Scope.OutOfScopeReason
+        PerUserMfaState    = $PerUserMfaState
+        MfaMethods         = $Methods.MfaMethods
+        UsableMfaMethods   = [string](Get-MfaValue -InputObject $Methods -Path 'UsableMfaMethods')
+        UnusableMfaMethods = [string](Get-MfaValue -InputObject $Methods -Path 'UnusableMfaMethods')
+        IsRegistered       = $Methods.IsRegistered
+        SecurityDefaults   = if ($SecurityDefaultsEnabled) { 'On' } else { 'Off' }
+        CaCoverage         = $CaResult.Coverage
+        CaPolicies         = $CaResult.PolicyNames -join '; '
+        EnforcedBy         = $Verdict.EnforcedBy
+        Verdict            = $Verdict.Verdict
+        ReviewFlag         = $reviewFlags -join '; '
     }
 }
 
-# Totals for Summary.txt and the console. Pure.
+# True when a report row's usable MFA methods are all phones (SMS or voice).
+function Test-MfaRowPhoneOnly {
+    [CmdletBinding()]
+    [OutputType([bool])]
+    param([Parameter(Mandatory)][object]$Row)
+
+    $names = @(([string]$Row.UsableMfaMethods) -split ', ' | Where-Object { $_ })
+    if ($names.Count -eq 0) { return $false }
+    return @($names | Where-Object { $_ -notlike 'Phone (*' }).Count -eq 0
+}
+
+# Totals for Summary.txt and the console. Pure (-Today defaults to today's date;
+# it decides whether the SMS and voice retirement warning applies).
 function Get-MfaSummary {
     [CmdletBinding()]
     [OutputType([pscustomobject])]
     param(
         [Parameter(Mandatory)][AllowEmptyCollection()][object[]]$Row,
-        [Parameter(Mandatory)][object]$TenantPolicy
+        [Parameter(Mandatory)][object]$TenantPolicy,
+        [datetime]$Today = (Get-Date).Date
     )
 
     $inScope = @($Row | Where-Object { $_.InScope })
@@ -1126,6 +1394,15 @@ function Get-MfaSummary {
         }
     }
 
+    # Registered MFA methods, but the authentication methods policy disables them all.
+    $onlyDisabled = { -not $_.UsableMfaMethods -and $_.UnusableMfaMethods }
+    # Any method-usability ReviewFlag (unknown type, missing setting, SMS-only
+    # alternate mobile, migration incomplete).
+    $usabilityFlagged = {
+        $flagText = [string]$_.ReviewFlag
+        @($Script:MethodReviewFlag.Values | Where-Object { $flagText.Contains($_) }).Count -gt 0
+    }
+
     # In-scope coverage % = (Protected + Enforced, not registered) / in-scope users
     $coverage = $null
     if ($inScope.Count -gt 0) {
@@ -1134,15 +1411,24 @@ function Get-MfaSummary {
     }
 
     return [pscustomobject]@{
-        TotalUsers              = $Row.Count
-        InScopeUsers            = $inScope.Count
-        VerdictCounts           = $verdictCounts
-        CoveragePercent         = $coverage
-        SecurityDefaultsEnabled = $TenantPolicy.SecurityDefaultsEnabled
-        MfaCaPolicies           = @($TenantPolicy.MfaPolicies)
-        ReportOnlyMfaPolicies   = @($TenantPolicy.ReportOnlyMfaPolicyNames)
-        PartialCaUsers          = @($Row | Where-Object { $_.CaCoverage -eq 'Partial' }).Count
-        PartialCaUsersInScope   = @($inScope | Where-Object { $_.CaCoverage -eq 'Partial' }).Count
+        TotalUsers                 = $Row.Count
+        InScopeUsers               = $inScope.Count
+        VerdictCounts              = $verdictCounts
+        CoveragePercent            = $coverage
+        SecurityDefaultsEnabled    = $TenantPolicy.SecurityDefaultsEnabled
+        MfaCaPolicies              = @($TenantPolicy.MfaPolicies)
+        ReportOnlyMfaPolicies      = @($TenantPolicy.ReportOnlyMfaPolicyNames)
+        PartialCaUsers             = @($Row | Where-Object { $_.CaCoverage -eq 'Partial' }).Count
+        PartialCaUsersInScope      = @($inScope | Where-Object { $_.CaCoverage -eq 'Partial' }).Count
+        MethodsPolicyMigration     = [string](Get-MfaValue -InputObject $TenantPolicy -Path 'MethodsPolicy.MigrationState')
+        OnlyDisabledUsers          = @($Row | Where-Object $onlyDisabled).Count
+        OnlyDisabledUsersInScope   = @($inScope | Where-Object $onlyDisabled).Count
+        CheckUsabilityUsers        = @($Row | Where-Object $usabilityFlagged).Count
+        CheckUsabilityUsersInScope = @($inScope | Where-Object $usabilityFlagged).Count
+        MigrationFlagUsers         = @($Row | Where-Object { ([string]$_.ReviewFlag).Contains($Script:MethodReviewFlag.Migration) }).Count
+        PhoneOnlyUsers             = @($Row | Where-Object { Test-MfaRowPhoneOnly -Row $_ }).Count
+        PhoneOnlyUsersInScope      = @($inScope | Where-Object { Test-MfaRowPhoneOnly -Row $_ }).Count
+        PhoneRetirementApplies     = $Today -ge $Script:PhoneRetirementDate
     }
 }
 
@@ -1191,6 +1477,22 @@ function Format-MfaSummary {
         foreach ($name in $Summary.ReportOnlyMfaPolicies) { "    - $name" }
     }
     '  Users with Partial CA coverage       {0,6}   ({1} in scope; see ReviewFlag in the report)' -f $Summary.PartialCaUsers, $Summary.PartialCaUsersInScope
+    ''
+    'AUTHENTICATION METHODS POLICY'
+    '  Migration state                      {0}' -f $(if ($Summary.MethodsPolicyMigration) { $Summary.MethodsPolicyMigration } else { '(not given by Graph)' })
+    '  Only MFA methods disabled by policy  {0,6}   ({1} in scope; registered, but none usable: IsRegistered False)' -f $Summary.OnlyDisabledUsers, $Summary.OnlyDisabledUsersInScope
+    '  Method usability to check by hand    {0,6}   ({1} in scope; see ReviewFlag in the report)' -f $Summary.CheckUsabilityUsers, $Summary.CheckUsabilityUsersInScope
+    if ($Summary.MethodsPolicyMigration -ne $Script:MethodsPolicyMigrationComplete) {
+        '  WARNING: the migration to the authentication methods policy is not complete. Until it'
+        '  is, "legacy policies are respected": the legacy MFA and SSPR policies may still let'
+        '  users use a method this policy disables. {0} user(s) whose verdict depends on such a' -f $Summary.MigrationFlagUsers
+        '  method are flagged "Authentication methods policy migration incomplete".'
+    }
+    if ($Summary.PhoneRetirementApplies -and $Summary.PhoneOnlyUsers -gt 0) {
+        '  WARNING: Microsoft-provided SMS and voice authentication is retired from 2027-02-01'
+        '  (2027-07-01 for Global Administrators and external users). {0} user(s) ({1} in scope)' -f $Summary.PhoneOnlyUsers, $Summary.PhoneOnlyUsersInScope
+        '  can use only a phone for MFA (UsableMfaMethods in the report).'
+    }
 }
 
 
@@ -1298,13 +1600,43 @@ function Get-MfaEnforcementTarget {
 # DATA COLLECTION (Graph reads)
 # =============================================================================
 
-# Reads the tenant-wide MFA settings: Security Defaults and the Conditional
-# Access policies. Returns:
+# Reads the authentication methods policy (method settings are expanded on GET)
+# and logs each method setting the tool uses. A read error stops the run, like
+# every other read: method usability is never guessed.
+function Get-MfaMethodsPolicy {
+    [CmdletBinding()]
+    [OutputType([pscustomobject])]
+    param()
+
+    $reply = Invoke-MfaGraphRequest -Method GET -Uri $Script:MethodsPolicyUri
+    $policy = ConvertTo-MfaMethodsPolicy -Policy $reply
+
+    $state = if ($policy.MigrationState) { $policy.MigrationState } else { '(not given)' }
+    Write-RunLog -Message "Authentication methods policy: migration state $state."
+    if ($policy.MigrationState -ne $Script:MethodsPolicyMigrationComplete) {
+        Write-RunLog -Level Warning -Message "The authentication methods policy migration is not complete ($state): the legacy MFA and SSPR policies may still allow a method this policy disables. Users whose verdict depends on such a method get a ReviewFlag."
+    }
+    foreach ($type in ($policy.Configurations.Keys | Sort-Object)) {
+        $configuration = $policy.Configurations[$type]
+        $id = [string](Get-MfaValue -InputObject $configuration -Path 'id')
+        $include = @(Get-MfaList -InputObject $configuration -Path 'includeTargets' | ForEach-Object { [string](Get-MfaValue -InputObject $_ -Path 'id') })
+        $exclude = @(Get-MfaList -InputObject $configuration -Path 'excludeTargets')
+        $targets = if ($include -contains 'all_users') { 'all users' } else { "$($include.Count) target(s)" }
+        Write-RunLog -Message "  Method setting $(if ($id) { $id } else { $type }): $([string](Get-MfaValue -InputObject $configuration -Path 'state')) (include: $targets; exclude: $($exclude.Count))"
+    }
+    return $policy
+}
+
+# Reads the tenant-wide MFA settings: Security Defaults, the Conditional
+# Access policies and the authentication methods policy. Returns:
 #   SecurityDefaultsEnabled, CaPolicyCount,
 #   MfaPolicies              (enabled policies that require MFA),
 #   ReportOnlyMfaPolicyNames (report-only policies that would require MFA),
 #   ReferencedGroupIds       (groups the MFA policies include or exclude),
-#   UsesRoles                (whether any MFA policy includes or excludes roles)
+#   UsesRoles                (whether any MFA policy includes or excludes roles),
+#   MethodsPolicy            (see ConvertTo-MfaMethodsPolicy),
+#   LookupGroupIds           (ReferencedGroupIds + the groups the methods
+#                             policy targets: the groups checked per user)
 function Get-MfaTenantPolicy {
     [CmdletBinding()]
     [OutputType([pscustomobject])]
@@ -1341,6 +1673,9 @@ function Get-MfaTenantPolicy {
             Get-MfaList -InputObject $_.Users -Path 'excludeRoles'
         }).Count -gt 0
 
+    $methodsPolicy = Get-MfaMethodsPolicy
+    $lookupGroupIds = @(@($groupIds) + @($methodsPolicy.GroupIds) | Select-Object -Unique)
+
     return [pscustomobject]@{
         SecurityDefaultsEnabled  = $sdEnabled
         CaPolicyCount            = $allPolicies.Count
@@ -1348,6 +1683,8 @@ function Get-MfaTenantPolicy {
         ReportOnlyMfaPolicyNames = $reportOnlyNames
         ReferencedGroupIds       = $groupIds
         UsesRoles                = $usesRoles
+        MethodsPolicy            = $methodsPolicy
+        LookupGroupIds           = $lookupGroupIds
     }
 }
 
@@ -1372,14 +1709,21 @@ function Get-MfaPerUserState {
     return $state.ToLowerInvariant()
 }
 
-# Returns the @odata.type of every authentication method a user has registered.
-function Get-MfaUserMethodType {
+# Returns every authentication method a user has registered, as objects with
+# Type (the @odata.type) and PhoneType (mobile, alternateMobile or office for
+# phones; empty for other methods).
+function Get-MfaUserMethod {
     [CmdletBinding()]
-    [OutputType([string])]
+    [OutputType([pscustomobject])]
     param([Parameter(Mandatory)][string]$UserId)
 
     $methods = @(Invoke-MfaGraphRequest -Method GET -Uri "v1.0/users/$UserId/authentication/methods")
-    return $methods | ForEach-Object { [string]$_['@odata.type'] }
+    foreach ($m in $methods) {
+        [pscustomobject]@{
+            Type      = [string]$m['@odata.type']
+            PhoneType = [string](Get-MfaValue -InputObject $m -Path 'phoneType')
+        }
+    }
 }
 
 # Returns which of the given groups the user is a member of, directly or
@@ -1419,7 +1763,8 @@ function Get-MfaUserRoleId {
 }
 
 # Reads everything about ONE user and returns their MfaReport.csv row.
-# Group and role lookups are only made when an MFA policy uses groups or roles.
+# Group lookups are only made when an MFA policy or an enabled method setting
+# targets groups; role lookups only when an MFA policy uses roles.
 function Get-MfaUserReportRow {
     [CmdletBinding()]
     [OutputType([pscustomobject])]
@@ -1431,12 +1776,22 @@ function Get-MfaUserReportRow {
 
     $userId = [string]$User['id']
     $perUserState = Get-MfaPerUserState -UserId $userId
-    $methods = Get-MfaMethodSummary -MethodType @(Get-MfaUserMethodType -UserId $userId)
 
     $groupIds = @()
-    if ($TenantPolicy.ReferencedGroupIds.Count -gt 0) {
-        $groupIds = @(Get-MfaUserGroupMatch -UserId $userId -GroupId $TenantPolicy.ReferencedGroupIds)
+    if ($TenantPolicy.LookupGroupIds.Count -gt 0) {
+        $groupIds = @(Get-MfaUserGroupMatch -UserId $userId -GroupId $TenantPolicy.LookupGroupIds)
     }
+    $methodParams = @{
+        Method        = @(Get-MfaUserMethod -UserId $userId)
+        MethodsPolicy = $TenantPolicy.MethodsPolicy
+        UserId        = $userId
+        GroupId       = $groupIds
+    }
+    $methods = Get-MfaMethodSummary @methodParams
+    foreach ($warning in $methods.Warnings) {
+        Write-RunLog -Level Warning -Message "$([string]$User['userPrincipalName']): $warning"
+    }
+
     $roleIds = @()
     if ($TenantPolicy.UsesRoles) { $roleIds = @(Get-MfaUserRoleId -UserId $userId) }
     $caResult = Get-MfaCaCoverage -Policy $TenantPolicy.MfaPolicies -UserId $userId -GroupId $groupIds -RoleId $roleIds
@@ -1764,7 +2119,8 @@ function Invoke-MfaEnforceUserMode {
     Write-RunLog -Level Step -Message "Reading per-user MFA state, MFA methods and policy coverage for $upn"
     $row = Get-MfaUserReportRow -User $user -TenantPolicy $tenantPolicy -Exclusion $Context.Exclusion
     $null = Export-MfaReportCsv -Row @($row) -FileName 'MfaReport.csv'
-    Write-RunLog -Message "Current: per-user MFA $($row.PerUserMfaState); methods: $(if ($row.MfaMethods) { $row.MfaMethods } else { 'none' }); CA coverage $($row.CaCoverage); verdict: $($row.Verdict)."
+    Write-RunLog -Message "Current: per-user MFA $($row.PerUserMfaState); methods: $(if ($row.MfaMethods) { $row.MfaMethods } else { 'none' }); usable: $(if ($row.UsableMfaMethods) { $row.UsableMfaMethods } else { 'none' }); CA coverage $($row.CaCoverage); verdict: $($row.Verdict)."
+    if ($row.ReviewFlag) { Write-RunLog -Message "Review flag: $($row.ReviewFlag)" }
     if (-not $row.InScope) {
         Write-RunLog -Level Warning -Message "$upn is out of scope ($($row.OutOfScopeReason)). It is changed only because it was named on purpose."
     }

@@ -1,8 +1,8 @@
 ﻿<#
 .SYNOPSIS
     MFA Audit Tool
-    Version 1.0.0
-    2026-12-14
+    Version 1.1.0
+    2026-12-16
     Author: Elias Karam
     Academic project — lab use only.
 
@@ -17,11 +17,12 @@
     user, checks which MFA methods each user has registered, and gives every user
     exactly one verdict:
 
-        Protected                  MFA is enforced AND the user has an MFA method.
+        Protected                  MFA is enforced AND the user has an MFA method
+                                   they can use.
         Enforced, not registered   MFA is enforced, but the user has no MFA method
-                                   yet (they will be asked to register one).
-        Registered, not enforced   The user has an MFA method, but nothing makes
-                                   them use it.
+                                   they can use (they will be asked to register one).
+        Registered, not enforced   The user has an MFA method they can use, but
+                                   nothing makes them use it.
         Unprotected                Neither.
 
     "Enforced" means: per-user MFA is Enabled or Enforced, OR Security Defaults is
@@ -34,6 +35,17 @@
     security key / passkey, software OATH (authenticator app code), Windows Hello
     for Business, platform credential (macOS Platform SSO). Password, email (only
     usable for password reset) and Temporary Access Pass do NOT count.
+
+    "Registered" (IsRegistered) means: the user has registered at least one of
+    those methods AND the tenant's authentication methods policy lets the user use
+    it (the method is enabled, the user is in its targets - all users or a group
+    they are in - and not in its exclusions). A phone counts when SMS or Voice
+    call allows the user (an office phone: Voice call only). Windows Hello for
+    Business and platform credential have no setting in that policy and always
+    count. A method type the tool does not know is counted, with a warning and a
+    ReviewFlag, so the report never silently under- or over-reports.
+    MfaReport.csv shows every registered method (MfaMethods), the ones that count
+    (UsableMfaMethods) and the ones the policy disables (UnusableMfaMethods).
 
     THE THREE MODES
         Report       Read-only. Writes the report for every user. Asks only for
@@ -68,6 +80,8 @@
         Report       User.Read, User.Read.All, UserAuthenticationMethod.Read.All,
                      Policy.Read.All, GroupMember.Read.All,
                      RoleManagement.Read.Directory
+                     (Policy.Read.All also reads the authentication methods
+                     policy.)
         EnforceUser  The same, plus Policy.ReadWrite.AuthenticationMethod
         EnforceAll   (the permission for changing per-user MFA).
         The Microsoft Learn page behind each permission is listed in

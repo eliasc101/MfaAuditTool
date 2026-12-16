@@ -1,6 +1,6 @@
 # MFA Audit Tool
 
-Version 1.0.0 · 2026-12-14 · Author: Elias Karam
+Version 1.1.0 · 2026-12-16 · Author: Elias Karam
 
 **Academic project — lab use only.**
 
@@ -17,10 +17,14 @@ Each user gets exactly one of four verdicts:
 
 | Verdict | Meaning |
 |---|---|
-| **Protected** | MFA is enforced AND the user has an MFA method registered. |
-| **Enforced, not registered** | MFA is enforced, but the user has no MFA method yet (they will be asked to register at next sign-in). |
-| **Registered, not enforced** | The user has an MFA method, but nothing makes them use it. |
+| **Protected** | MFA is enforced AND the user has an MFA method registered that they can use. |
+| **Enforced, not registered** | MFA is enforced, but the user has no MFA method they can use yet (they will be asked to register at next sign-in). |
+| **Registered, not enforced** | The user has an MFA method they can use, but nothing makes them use it. |
 | **Unprotected** | Neither. |
+
+"Registered" counts only methods that the tenant's authentication methods
+policy lets the user use (version 1.1.0); see
+[What "registered" means](#what-registered-means-isregistered).
 
 > **Lab first.** This tool was built for an isolated lab tenant with fictional
 > users. Run it in a lab before any real tenant. Changing MFA in a production
@@ -136,12 +140,21 @@ only. The list lives in one place: `$Script:Scopes` in `MfaAuditTool.psm1`.
 | `User.Read` | all | Tenant ID and domains; your own roles | [List organization](https://learn.microsoft.com/graph/api/organization-list?view=graph-rest-1.0), [List memberOf](https://learn.microsoft.com/graph/api/user-list-memberof?view=graph-rest-1.0) |
 | `User.Read.All` | all | List users / get one user (`User.ReadBasic.All` lacks `accountEnabled` and `userType`) | [List users](https://learn.microsoft.com/graph/api/user-list?view=graph-rest-1.0), [Get user](https://learn.microsoft.com/graph/api/user-get?view=graph-rest-1.0) |
 | `UserAuthenticationMethod.Read.All` | all | Each user's registered methods | [List methods](https://learn.microsoft.com/graph/api/authentication-list-methods?view=graph-rest-1.0) |
-| `Policy.Read.All` | all | Per-user MFA state (beta), Security Defaults, Conditional Access | [Get method states](https://learn.microsoft.com/graph/api/authentication-get?view=graph-rest-beta), [Security Defaults](https://learn.microsoft.com/graph/api/identitysecuritydefaultsenforcementpolicy-get?view=graph-rest-1.0), [List CA policies](https://learn.microsoft.com/graph/api/conditionalaccessroot-list-policies?view=graph-rest-1.0) |
-| `GroupMember.Read.All` | all | Is the user in a group a CA policy targets? | [checkMemberGroups](https://learn.microsoft.com/graph/api/directoryobject-checkmembergroups?view=graph-rest-1.0) |
+| `Policy.Read.All` | all | Per-user MFA state (beta), Security Defaults, Conditional Access, the authentication methods policy | [Get method states](https://learn.microsoft.com/graph/api/authentication-get?view=graph-rest-beta), [Security Defaults](https://learn.microsoft.com/graph/api/identitysecuritydefaultsenforcementpolicy-get?view=graph-rest-1.0), [List CA policies](https://learn.microsoft.com/graph/api/conditionalaccessroot-list-policies?view=graph-rest-1.0), [Get authenticationMethodsPolicy](https://learn.microsoft.com/graph/api/authenticationmethodspolicy-get?view=graph-rest-1.0) |
+| `GroupMember.Read.All` | all | Is the user in a group a CA policy or an authentication method setting targets? | [checkMemberGroups](https://learn.microsoft.com/graph/api/directoryobject-checkmembergroups?view=graph-rest-1.0) |
 | `RoleManagement.Read.Directory` | all | Does the user hold a role a CA policy targets, or any admin role? | [List roleAssignments](https://learn.microsoft.com/graph/api/rbacapplication-list-roleassignments?view=graph-rest-1.0) |
 | `Policy.ReadWrite.AuthenticationMethod` | `EnforceUser`, `EnforceAll` | Change per-user MFA (beta) | [Update method states](https://learn.microsoft.com/graph/api/authentication-update?view=graph-rest-beta) |
 
-No permission is marked TODO-VERIFY: all were checked on Microsoft Learn on 2026-12-14.
+No permission is marked TODO-VERIFY: all were checked on Microsoft Learn on
+2026-12-14, and the authentication methods policy read on 2026-12-16.
+
+Version 1.1.0 adds **no scope**. It reads
+`GET /policies/authenticationMethodsPolicy`, whose page lists
+`Policy.Read.AuthenticationMethod` as least privileged and
+"`Policy.ReadWrite.AuthenticationMethod`, `Policy.Read.All`" as higher. The tool
+already holds `Policy.Read.All` for the reads above, so it uses that rather than
+asking for one more scope. The same page lists Global Reader and Authentication
+Policy Administrator as supported roles, so the roles above do not change.
 
 ## How to run each mode
 
@@ -235,13 +248,62 @@ AND the user is not on the exclusion list. Everyone is still reported; the
 
 ### MFA methods
 
-Only these six method types count as MFA (`IsRegistered`). The list is one
-setting, `$Script:MfaCapableMethodTypes`, in `MfaAuditTool.psm1`:
+Only these six method types count as MFA. The list is one setting,
+`$Script:MfaCapableMethodTypes`, in `MfaAuditTool.psm1`:
 
 Microsoft Authenticator, Phone, FIDO2 security key / passkey, Software OATH
 token, Windows Hello for Business, Platform credential (macOS).
 
 Password, email (password reset only) and Temporary Access Pass do **not** count.
+
+### What "registered" means (IsRegistered)
+
+`IsRegistered` is `True` when the user has registered at least one MFA method
+**that the tenant's authentication methods policy lets them use**. A method
+the user registered but the policy disables (Entra lists it under "Non-usable
+authentication methods – Disabled by policy") does not count.
+
+The tool reads the policy once per tenant read (`Report`; the read before the
+change in `EnforceUser`; the before and after reads of `EnforceAll`) with
+`GET /policies/authenticationMethodsPolicy`, whose method settings are
+"Automatically expanded on GET"
+([authenticationMethodsPolicy](https://learn.microsoft.com/graph/api/resources/authenticationmethodspolicy?view=graph-rest-1.0)).
+If that read fails, or returns no method settings, the run stops (exit code 1):
+the tool never guesses.
+
+A method setting allows a user when all three hold:
+
+1. its `state` is `enabled`;
+2. its `includeTargets` has `all_users`, the user, or a group the user is in
+   (checked with `checkMemberGroups`, the same lookup as for Conditional Access);
+3. its `excludeTargets` has none of these (exclusion always wins).
+
+Which setting governs which method:
+
+| Registered method | Counts when this setting allows the user |
+|---|---|
+| Microsoft Authenticator | Microsoft Authenticator |
+| FIDO2 security key / passkey | Passkey (FIDO2) |
+| Software OATH token | Third-party software OATH tokens ("If users register Microsoft Authenticator only for OTP code using the I want to use a different authenticator app wizard, it's needed to enable Third-party software OATH tokens policy", [How to migrate MFA and SSPR policy settings](https://learn.microsoft.com/entra/identity/authentication/how-to-authentication-methods-manage)) |
+| Phone, `phoneType` mobile | SMS **or** Voice call |
+| Phone, `phoneType` alternateMobile | SMS **or** Voice call; ReviewFlag when only SMS allows it |
+| Phone, `phoneType` office | Voice call |
+| Windows Hello for Business, Platform credential (macOS) | Always: the policy has no setting for them, so it cannot turn them off |
+
+The tool **never silently under- or over-reports**. When it cannot tell whether
+a method is usable, it counts the method and flags the user, with a warning in
+`RunLog.txt`:
+
+| ReviewFlag | When |
+|---|---|
+| `Unknown authentication method type – check method usability manually` | A method type the tool does not map (today: external authentication methods, QR code + PIN, resource account key, and any type Microsoft adds later), or a phone with an unknown `phoneType`. |
+| `Method setting missing from the authentication methods policy – check method usability manually` | The policy has no setting for a mapped method. |
+| `Alternate mobile phone counted through SMS only – check method usability manually` | An alternate mobile phone counts only because SMS allows it. |
+| `Authentication methods policy migration incomplete – check method usability manually` | `policyMigrationState` is not `migrationComplete`, and the user's verdict depends on a method the policy disables (no usable method, at least one disabled one). Until the migration is complete "legacy policies are respected", so the legacy MFA and SSPR policies may still allow that method. |
+
+The tool only changes what "registered" means. The verdict rules, the guard,
+the exclusion and admin-role rules and the EnforceAll target selection are as
+before (target selection does not look at `IsRegistered`).
 
 ### Conditional Access coverage
 
@@ -279,6 +341,8 @@ only, and guests are reported as out of scope.
 `ConditionalAccess` (CaCoverage `Full`). If it is not empty, MFA is enforced.
 The verdict then follows the table at the top. Partial coverage does **not**
 count as enforced, and sets `ReviewFlag` to `Partial CA coverage - manual review`.
+`ReviewFlag` can hold several flags, joined with `; `: the CA flag first, then
+the method flags above.
 The verdict logic is a pure function (`Get-MfaVerdict`), tested on its own.
 
 ## Safety features
@@ -325,8 +389,23 @@ committed to this repository.
 
 **MfaReport.csv** columns, in order:
 `UserPrincipalName, DisplayName, UserId, AccountEnabled, UserType, InScope,
-OutOfScopeReason, PerUserMfaState, MfaMethods, IsRegistered, SecurityDefaults,
-CaCoverage, CaPolicies, EnforcedBy, Verdict, ReviewFlag`
+OutOfScopeReason, PerUserMfaState, MfaMethods, UsableMfaMethods,
+UnusableMfaMethods, IsRegistered, SecurityDefaults, CaCoverage, CaPolicies,
+EnforcedBy, Verdict, ReviewFlag`
+
+| Column | Holds |
+|---|---|
+| `MfaMethods` | Every MFA method the user registered, usable or not (as in 1.0.0), e.g. `Phone, Microsoft Authenticator`. |
+| `UsableMfaMethods` (1.1.0) | The methods that count toward `IsRegistered`. Phones show their type, e.g. `Phone (mobile)`. |
+| `UnusableMfaMethods` (1.1.0) | The methods the authentication methods policy disables for this user. |
+| `IsRegistered` | `True` when `UsableMfaMethods` is not empty. |
+
+**Summary.txt** ends with an **AUTHENTICATION METHODS POLICY** block: the
+policy's migration state, the number of users whose only registered MFA
+methods are disabled by policy (all users and in scope), and the number of
+users with a method-usability ReviewFlag. It adds a warning when the migration
+is not complete, and, from 2027-02-01, when users can use only a phone for MFA
+(see [Known limitations](#known-limitations)).
 
 **Snapshot-&lt;RunId&gt;.csv** columns:
 `Timestamp, RunId, TenantId, UserPrincipalName, UserId, PerUserMfaState, Verdict`
@@ -566,6 +645,19 @@ Expected verdicts in `MfaReport.csv`:
 2. Assumes `labadmin` registered Microsoft Authenticator at its first sign-in
    (step 1.3).
 
+The table assumes SMS is on for LAB-SMS-Methods (harness 1.1.0, see
+[SMS in the authentication methods policy](#sms-in-the-authentication-methods-policy)).
+Tool 1.1.0 counts a phone only when the policy lets the user use it. In a lab
+built with harness 1.0.0, SMS is still off, so until you run
+`Reset-MfaLab.ps1` the Report shows `lab.protected` and `lab.ca.full` as
+**Enforced, not registered** and `lab.registered` as **Unprotected**, each with
+`UnusableMfaMethods` = `Phone (mobile)`. If the tenant's
+`policyMigrationState` is not `migrationComplete` (shown in `Summary.txt`),
+those three also carry the ReviewFlag
+`Authentication methods policy migration incomplete – check method usability manually`.
+After `Reset-MfaLab.ps1 -WhatIf` (it lists the SMS change) and
+`Reset-MfaLab.ps1`, the Report matches the table.
+
 Other enabled Conditional Access policies change these verdicts. Initialize and
 Reset warn about every enabled policy that is not a lab policy, and never change
 it. With Security Defaults off, Microsoft can add
@@ -778,7 +870,9 @@ help at the top of `tests\MfaAuditTool.Tests.ps1`.
 The lab tests run Initialize and Reset against a fake lab tenant, then run the
 tool's Report and EnforceAll `-WhatIf` against it as `op.reader` and
 `op.policyadmin`, and check the expected verdicts and the EnforceAll result in
-[Lab setup](#lab-setup).
+[Lab setup](#lab-setup). One lab test turns SMS off again (as in a lab built
+before harness 1.1.0), checks the three verdicts the tool then gives, runs
+Reset and checks the table again.
 
 ## Known limitations
 
@@ -801,3 +895,50 @@ tool's Report and EnforceAll `-WhatIf` against it as `op.reader` and
   decisions are never made on half-read data.
 - **Per-user MFA only.** The tool enforces with per-user MFA. It does not create
   or change Conditional Access policies or Security Defaults.
+
+Method usability (`IsRegistered`, version 1.1.0) follows the authentication
+methods policy's enable, include and exclude settings only:
+
+- **Nested groups.** A member of a nested group counts as a member
+  (`checkMemberGroups` is transitive). The Microsoft Learn pages this was
+  checked against do not say whether nested groups count for a method's
+  targets. If a method targets a group that holds other groups, check in the
+  Entra admin center.
+- **Microsoft Authenticator mode.** An Authenticator target's
+  `authenticationMode` "Determines which types of notifications can be used for
+  sign-in" (`any`, `deviceBasedPush` (passwordless only), `push`;
+  [microsoftAuthenticatorAuthenticationMethodTarget](https://learn.microsoft.com/graph/api/resources/microsoftauthenticatorauthenticationmethodtarget?view=graph-rest-1.0)).
+  The tool counts a registered Authenticator the setting allows, whatever the
+  mode.
+- **Method settings beyond on/off.** FIDO2 key restrictions (allowed or blocked
+  AAGUIDs), passkey profiles, the Microsoft Authenticator OTP switch and other
+  per-method options are not checked.
+- **Office phones.** The Voice call setting's `isOfficePhoneAllowed` is about
+  registering office phones ("true if users can register office phones"), so
+  the tool does not use it: an office phone counts when Voice call allows the
+  user.
+- **Voice call in trials.** "Phone call verification isn't available for
+  Microsoft Entra tenants with trial subscriptions"
+  ([Voice call](https://learn.microsoft.com/entra/identity/authentication/concept-authentication-phone-options)).
+  In a trial, a phone that counts only through Voice call may not work.
+- **Methods v1.0 does not list.** The tool reads methods from v1.0, which
+  "only returns methods supported on this API version". Hardware OATH tokens and
+  certificates (X.509) have settings in the policy but are not in v1.0's list of
+  user methods, so they never count.
+- **Security Defaults.** Under Security Defaults users register "Microsoft
+  Authenticator app using notifications" (or an OATH TOTP app), and Learn says
+  "Don't disable methods for your organization if you're using security
+  defaults" ([Security defaults](https://learn.microsoft.com/entra/fundamentals/security-defaults)).
+  The tool applies the policy the same way with or without Security Defaults.
+- **Legacy policies.** Until `policyMigrationState` is `migrationComplete`, the
+  legacy MFA and SSPR policies may allow a method this policy disables. The
+  tool does not read the legacy policies; it flags the users whose verdict
+  depends on such a method and says so in `Summary.txt`.
+- **SMS and voice retirement.** Microsoft-provided SMS and voice authentication
+  is retired on **2027-02-01** (2027-07-01 for Global Administrators and
+  external users); after that, users whose only MFA method is SMS or voice must
+  register a passkey at sign-in, unless a telephony provider is configured
+  ([Passkeys by default and retirement of Microsoft-provided SMS and voice authentication](https://learn.microsoft.com/entra/identity/authentication/concept-sms-voice-retirement)).
+  The tool still counts a phone the policy allows. From 2027-02-01,
+  `Summary.txt` warns with the number of users whose usable MFA methods are
+  phones only.

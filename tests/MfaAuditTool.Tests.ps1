@@ -1,8 +1,8 @@
 ﻿<#
 .SYNOPSIS
     MFA Audit Tool
-    Version 1.0.0
-    2026-12-14
+    Version 1.1.0
+    2026-12-16
     Author: Elias Karam
     Academic project — lab use only.
 
@@ -28,8 +28,9 @@
         TC-14      Unknown UPN                 Mode 2
         TC-15      Throttling (429) retry      Graph wrapper
         TC-16      Restore with -TargetState   Mode 2
-    Other blocks cover method classification, exclusion CSV checks, scope rules,
-    the wrong-tenant check and the ChangeLog.csv format.
+    Other blocks cover method classification, method usability under the
+    authentication methods policy (version 1.1.0), exclusion CSV checks, scope
+    rules, the wrong-tenant check and the ChangeLog.csv format.
 
     Run from the tool folder:
         Invoke-Pester -Path .\tests -Output Detailed
@@ -56,17 +57,87 @@ BeforeAll {
     }
 
     # --- The fake tenant --------------------------------------------------------
+    # A target of a method setting, as Graph returns it.
+    function Get-FakeTarget {
+        param([string]$Id = 'all_users', [string]$TargetType = 'group')
+        return @{ targetType = $TargetType; id = $Id; isRegistrationRequired = $false }
+    }
+
+    # The authentication methods policy, shaped like the Graph reply of
+    # GET /policies/authenticationMethodsPolicy. By default every method setting
+    # the tool reads is enabled for all users and the migration is complete, so
+    # methods count as they did in 1.0.0. -Setting changes single settings:
+    #   @{ Sms = @{ state = 'disabled' }; Voice = @{ state = 'enabled'; includeTargets = @(Get-FakeTarget 'g1') } }
+    # -Remove leaves settings out of the reply.
+    function Build-FakeMethodsPolicy {
+        param(
+            [string]$MigrationState = 'migrationComplete',
+            [hashtable]$Setting = @{},
+            [string[]]$Remove = @()
+        )
+        $types = [ordered]@{
+            Fido2                  = 'fido2AuthenticationMethodConfiguration'
+            MicrosoftAuthenticator = 'microsoftAuthenticatorAuthenticationMethodConfiguration'
+            Sms                    = 'smsAuthenticationMethodConfiguration'
+            TemporaryAccessPass    = 'temporaryAccessPassAuthenticationMethodConfiguration'
+            SoftwareOath           = 'softwareOathAuthenticationMethodConfiguration'
+            Voice                  = 'voiceAuthenticationMethodConfiguration'
+            Email                  = 'emailAuthenticationMethodConfiguration'
+        }
+        $configurations = foreach ($id in $types.Keys) {
+            if ($id -in $Remove) { continue }
+            $configuration = @{
+                '@odata.type'  = "#microsoft.graph.$($types[$id])"
+                id             = $id
+                state          = 'enabled'
+                includeTargets = @(Get-FakeTarget)
+                excludeTargets = @()
+            }
+            if ($Setting.ContainsKey($id)) {
+                foreach ($key in $Setting[$id].Keys) { $configuration[$key] = $Setting[$id][$key] }
+            }
+            $configuration
+        }
+        return @{
+            id                                 = 'authenticationMethodsPolicy'
+            policyMigrationState               = $MigrationState
+            authenticationMethodConfigurations = @($configurations)
+        }
+    }
+
+    # A registered method, as Get-MfaUserMethod returns it.
+    function Get-FakeMethod {
+        param([Parameter(Mandatory)][string]$Type, [string]$PhoneType = '')
+        return [pscustomobject]@{ Type = "#microsoft.graph.$Type"; PhoneType = $PhoneType }
+    }
+
+    # Runs Get-MfaMethodSummary inside the module for one user (u1 by default).
+    function Invoke-MethodSummary {
+        param(
+            [object[]]$Method = @(),
+            [hashtable]$Policy = (Build-FakeMethodsPolicy),
+            [string[]]$GroupId = @(),
+            [string]$UserId = 'u1'
+        )
+        return InModuleScope MfaAuditTool -Parameters @{ M = $Method; P = $Policy; G = $GroupId; U = $UserId } {
+            param($M, $P, $G, $U)
+            Get-MfaMethodSummary -Method $M -MethodsPolicy (ConvertTo-MfaMethodsPolicy -Policy $P) -UserId $U -GroupId $G
+        }
+    }
+
     # Builds a small tenant. Tests change its parts before running the tool.
     function Build-FakeTenant {
         $tenant = @{
-            OperatorRoles    = @($script:RoleId.GlobalAdministrator)
-            SecurityDefaults = $false
-            CaPolicies       = @()
-            Users            = [ordered]@{}   # id -> user object
-            PerUserState     = @{}            # id -> disabled | enabled | enforced
-            Methods          = @{}            # id -> @odata.type list
-            GroupMembers     = @{}            # group id -> user ids (transitive)
-            RoleAssignments  = @{}            # user id -> role template ids
+            OperatorRoles      = @($script:RoleId.GlobalAdministrator)
+            SecurityDefaults   = $false
+            CaPolicies         = @()
+            Users              = [ordered]@{}   # id -> user object
+            PerUserState       = @{}            # id -> disabled | enabled | enforced
+            Methods            = @{}            # id -> method objects as Graph returns them
+            GroupMembers       = @{}            # group id -> user ids (transitive)
+            RoleAssignments    = @{}            # user id -> role template ids
+            MethodsPolicy      = Build-FakeMethodsPolicy
+            MethodsPolicyError = $null          # HTTP status to fail the policy read with
         }
         return $tenant
     }
@@ -78,7 +149,7 @@ BeforeAll {
             [Parameter(Mandatory)][string]$Id,
             [Parameter(Mandatory)][string]$Upn,
             [string]$State = 'disabled',
-            [string[]]$MethodTypes = @('passwordAuthenticationMethod'),
+            [string[]]$MethodTypes = @('passwordAuthenticationMethod'),   # a phone is a mobile phone
             [bool]$Enabled = $true,
             [string]$UserType = 'Member',
             [string[]]$Roles = @()
@@ -91,7 +162,11 @@ BeforeAll {
             userType          = $UserType
         }
         $Tenant.PerUserState[$Id] = $State
-        $Tenant.Methods[$Id] = @($MethodTypes | ForEach-Object { "#microsoft.graph.$_" })
+        $Tenant.Methods[$Id] = @(foreach ($type in $MethodTypes) {
+                $method = @{ '@odata.type' = "#microsoft.graph.$type"; id = [guid]::NewGuid().ToString() }
+                if ($type -eq 'phoneAuthenticationMethod') { $method['phoneType'] = 'mobile'; $method['phoneNumber'] = '+1 2065550100' }
+                $method
+            })
         $Tenant.RoleAssignments[$Id] = @($Roles)
     }
 
@@ -170,7 +245,7 @@ BeforeAll {
                 return @{ perUserMfaState = $t.PerUserState[$id] }
             }
             '^v1\.0/users/([^/]+)/authentication/methods' {
-                return @($t.Methods[$Matches[1]] | ForEach-Object { @{ '@odata.type' = $_; id = [guid]::NewGuid().ToString() } })
+                return @($t.Methods[$Matches[1]] | ForEach-Object { $_.Clone() })
             }
             '^v1\.0/users/([^/]+)/checkMemberGroups' {
                 $id = $Matches[1]
@@ -185,6 +260,14 @@ BeforeAll {
             }
             '^v1\.0/identity/conditionalAccess/policies' {
                 return @($t.CaPolicies)
+            }
+            '^v1\.0/policies/authenticationMethodsPolicy$' {
+                if ($t.MethodsPolicyError) {
+                    $ex = [System.Exception]::new("Graph GET $Uri failed. HTTP $($t.MethodsPolicyError) (Authorization_RequestDenied): Insufficient privileges to complete the operation.")
+                    $ex.Data['StatusCode'] = $t.MethodsPolicyError
+                    throw $ex
+                }
+                return $t.MethodsPolicy
             }
             default { throw "Fake Graph has no answer for $Method $Uri" }
         }
@@ -664,13 +747,11 @@ Describe 'MfaAuditTool' {
 
     Describe 'MFA method classification Get-MfaMethodSummary (pure)' {
         It 'does not count password, email or Temporary Access Pass' {
-            $result = InModuleScope MfaAuditTool {
-                Get-MfaMethodSummary -MethodType @(
-                    '#microsoft.graph.passwordAuthenticationMethod'
-                    '#microsoft.graph.emailAuthenticationMethod'
-                    '#microsoft.graph.temporaryAccessPassAuthenticationMethod'
-                )
-            }
+            $result = Invoke-MethodSummary -Method @(
+                Get-FakeMethod -Type 'passwordAuthenticationMethod'
+                Get-FakeMethod -Type 'emailAuthenticationMethod'
+                Get-FakeMethod -Type 'temporaryAccessPassAuthenticationMethod'
+            )
             $result.IsRegistered | Should -BeFalse
             $result.MfaMethods | Should -Be ''
         }
@@ -683,19 +764,241 @@ Describe 'MfaAuditTool' {
             @{ Type = 'windowsHelloForBusinessAuthenticationMethod' }
             @{ Type = 'platformCredentialAuthenticationMethod' }
         ) {
-            $result = InModuleScope MfaAuditTool -Parameters @{ T = "#microsoft.graph.$Type" } {
-                param($T)
-                Get-MfaMethodSummary -MethodType @('#microsoft.graph.passwordAuthenticationMethod', $T)
-            }
+            $phoneType = if ($Type -eq 'phoneAuthenticationMethod') { 'mobile' } else { '' }
+            $result = Invoke-MethodSummary -Method @((Get-FakeMethod -Type 'passwordAuthenticationMethod'), (Get-FakeMethod -Type $Type -PhoneType $phoneType))
             $result.IsRegistered | Should -BeTrue
             $result.MfaMethods | Should -Not -BeNullOrEmpty
         }
 
         It 'lists each method name once' {
-            $result = InModuleScope MfaAuditTool {
-                Get-MfaMethodSummary -MethodType @('#microsoft.graph.phoneAuthenticationMethod', '#microsoft.graph.phoneAuthenticationMethod', '#microsoft.graph.fido2AuthenticationMethod')
-            }
+            $result = Invoke-MethodSummary -Method @(
+                Get-FakeMethod -Type 'phoneAuthenticationMethod' -PhoneType 'mobile'
+                Get-FakeMethod -Type 'phoneAuthenticationMethod' -PhoneType 'office'
+                Get-FakeMethod -Type 'fido2AuthenticationMethod'
+            )
             $result.MfaMethods | Should -Be 'Phone, FIDO2 security key / passkey'
+            $result.UsableMfaMethods | Should -Be 'Phone (mobile), Phone (office), FIDO2 security key / passkey'
+            $result.UnusableMfaMethods | Should -Be ''
+        }
+    }
+
+    Describe 'Method usability under the authentication methods policy (pure)' {
+        BeforeAll {
+            $script:MobilePhone = Get-FakeMethod -Type 'phoneAuthenticationMethod' -PhoneType 'mobile'
+            $script:Password = Get-FakeMethod -Type 'passwordAuthenticationMethod'
+            # A new tenant: SMS and Voice disabled, everything else enabled for all users.
+            $script:PhoneOff = @{ Sms = @{ state = 'disabled' }; Voice = @{ state = 'disabled' } }
+            $script:UnknownFlag = 'Unknown authentication method type – check method usability manually'
+            $script:MigrationFlag = 'Authentication methods policy migration incomplete – check method usability manually'
+        }
+
+        It 'SMS disabled (Voice disabled too, as in a new tenant) -> a phone-only user is not registered' {
+            $result = Invoke-MethodSummary -Method @($script:Password, $script:MobilePhone) -Policy (Build-FakeMethodsPolicy -Setting $script:PhoneOff)
+            $result.IsRegistered | Should -BeFalse
+            $result.MfaMethods | Should -Be 'Phone'
+            $result.UsableMfaMethods | Should -Be ''
+            $result.UnusableMfaMethods | Should -Be 'Phone (mobile)'
+            $result.OnlyDisabled | Should -BeTrue
+            $result.ReviewFlags | Should -BeNullOrEmpty
+        }
+
+        It 'SMS enabled for a group the user is in -> registered; a user outside the group -> not registered' {
+            $policy = Build-FakeMethodsPolicy -Setting @{ Sms = @{ state = 'enabled'; includeTargets = @(Get-FakeTarget 'g-sms') }; Voice = @{ state = 'disabled' } }
+            $member = Invoke-MethodSummary -Method @($script:MobilePhone) -Policy $policy -GroupId @('g-sms')
+            $member.IsRegistered | Should -BeTrue
+            $member.UsableMfaMethods | Should -Be 'Phone (mobile)'
+            $outsider = Invoke-MethodSummary -Method @($script:MobilePhone) -Policy $policy -GroupId @('g-other')
+            $outsider.IsRegistered | Should -BeFalse
+            $outsider.UnusableMfaMethods | Should -Be 'Phone (mobile)'
+        }
+
+        It 'SMS enabled, but the user is in excludeTargets -> not registered (exclusion wins over all_users)' {
+            $policy = Build-FakeMethodsPolicy -Setting @{ Sms = @{ state = 'enabled'; excludeTargets = @(Get-FakeTarget 'g-no-sms') }; Voice = @{ state = 'disabled' } }
+            $result = Invoke-MethodSummary -Method @($script:MobilePhone) -Policy $policy -GroupId @('g-no-sms')
+            $result.IsRegistered | Should -BeFalse
+            $result.UnusableMfaMethods | Should -Be 'Phone (mobile)'
+            # The same user, not in the excluded group:
+            (Invoke-MethodSummary -Method @($script:MobilePhone) -Policy $policy).IsRegistered | Should -BeTrue
+        }
+
+        It 'a phone counts when Voice is enabled, even with SMS off (mobile and office phone)' {
+            $policy = Build-FakeMethodsPolicy -Setting @{ Sms = @{ state = 'disabled' }; Voice = @{ state = 'enabled' } }
+            $mobile = Invoke-MethodSummary -Method @($script:MobilePhone) -Policy $policy
+            $mobile.IsRegistered | Should -BeTrue
+            $mobile.ReviewFlags | Should -BeNullOrEmpty
+            $office = Invoke-MethodSummary -Method @(Get-FakeMethod -Type 'phoneAuthenticationMethod' -PhoneType 'office') -Policy $policy
+            $office.IsRegistered | Should -BeTrue
+        }
+
+        It 'an office phone does not count through SMS (calls only)' {
+            $policy = Build-FakeMethodsPolicy -Setting @{ Sms = @{ state = 'enabled' }; Voice = @{ state = 'disabled' } }
+            $result = Invoke-MethodSummary -Method @(Get-FakeMethod -Type 'phoneAuthenticationMethod' -PhoneType 'office') -Policy $policy
+            $result.IsRegistered | Should -BeFalse
+            $result.UnusableMfaMethods | Should -Be 'Phone (office)'
+        }
+
+        It 'an alternate mobile phone counts through SMS only with a review flag, and through Voice without one' {
+            $alternate = Get-FakeMethod -Type 'phoneAuthenticationMethod' -PhoneType 'alternateMobile'
+            $smsOnly = Invoke-MethodSummary -Method @($alternate) -Policy (Build-FakeMethodsPolicy -Setting @{ Voice = @{ state = 'disabled' } })
+            $smsOnly.IsRegistered | Should -BeTrue
+            $smsOnly.ReviewFlags | Should -Be @('Alternate mobile phone counted through SMS only – check method usability manually')
+            $voice = Invoke-MethodSummary -Method @($alternate) -Policy (Build-FakeMethodsPolicy -Setting @{ Sms = @{ state = 'disabled' } })
+            $voice.IsRegistered | Should -BeTrue
+            $voice.ReviewFlags | Should -BeNullOrEmpty
+        }
+
+        It 'Microsoft Authenticator enabled for all_users -> registered; disabled -> not registered' {
+            $authenticator = Get-FakeMethod -Type 'microsoftAuthenticatorAuthenticationMethod'
+            $policy = Build-FakeMethodsPolicy -Setting (@{ MicrosoftAuthenticator = @{ state = 'enabled'; includeTargets = @(Get-FakeTarget 'all_users') } } + $script:PhoneOff)
+            $result = Invoke-MethodSummary -Method @($script:Password, $authenticator) -Policy $policy
+            $result.IsRegistered | Should -BeTrue
+            $result.UsableMfaMethods | Should -Be 'Microsoft Authenticator'
+            $off = Invoke-MethodSummary -Method @($authenticator) -Policy (Build-FakeMethodsPolicy -Setting @{ MicrosoftAuthenticator = @{ state = 'disabled' } })
+            $off.IsRegistered | Should -BeFalse
+            $off.UnusableMfaMethods | Should -Be 'Microsoft Authenticator'
+        }
+
+        It 'a target that names the user directly includes (and excludes) that user' {
+            $policy = Build-FakeMethodsPolicy -Setting @{ Fido2 = @{ includeTargets = @(Get-FakeTarget -Id 'u1' -TargetType 'user') } }
+            $key = Get-FakeMethod -Type 'fido2AuthenticationMethod'
+            (Invoke-MethodSummary -Method @($key) -Policy $policy -UserId 'u1').IsRegistered | Should -BeTrue
+            (Invoke-MethodSummary -Method @($key) -Policy $policy -UserId 'u2').IsRegistered | Should -BeFalse
+            $excluded = Build-FakeMethodsPolicy -Setting @{ Fido2 = @{ excludeTargets = @(Get-FakeTarget -Id 'u1' -TargetType 'user') } }
+            (Invoke-MethodSummary -Method @($key) -Policy $excluded -UserId 'u1').IsRegistered | Should -BeFalse
+        }
+
+        It 'Windows Hello for Business and platform credential always count: the policy has no setting for them' {
+            $policy = Build-FakeMethodsPolicy -Setting @{ Fido2 = @{ state = 'disabled' }; MicrosoftAuthenticator = @{ state = 'disabled' }; SoftwareOath = @{ state = 'disabled' }; Sms = @{ state = 'disabled' }; Voice = @{ state = 'disabled' } }
+            foreach ($type in 'windowsHelloForBusinessAuthenticationMethod', 'platformCredentialAuthenticationMethod') {
+                $result = Invoke-MethodSummary -Method @(Get-FakeMethod -Type $type) -Policy $policy
+                $result.IsRegistered | Should -BeTrue -Because $type
+                $result.ReviewFlags | Should -BeNullOrEmpty
+            }
+        }
+
+        It 'an unknown type (<Type>) is counted as usable, with a warning and a review flag' -ForEach @(
+            @{ Type = 'externalAuthenticationMethod' }
+            @{ Type = 'qrCodePinAuthenticationMethod' }
+            @{ Type = 'resourceAccountKeyAuthenticationMethod' }
+            @{ Type = 'someFutureAuthenticationMethod' }
+        ) {
+            $result = Invoke-MethodSummary -Method @($script:Password, (Get-FakeMethod -Type $Type)) -Policy (Build-FakeMethodsPolicy -Setting $script:PhoneOff)
+            $result.IsRegistered | Should -BeTrue
+            $result.MfaMethods | Should -Be "$Type (unknown type)"
+            $result.UsableMfaMethods | Should -Be "$Type (unknown type)"
+            $result.ReviewFlags | Should -Be @($script:UnknownFlag)
+            $result.Warnings | Should -HaveCount 1
+            $result.Warnings[0] | Should -BeLike "$Type (unknown type) is not a method type the tool knows*"
+        }
+
+        It 'a phone with an unknown phoneType is counted, with the unknown-type flag' {
+            $result = Invoke-MethodSummary -Method @(Get-FakeMethod -Type 'phoneAuthenticationMethod' -PhoneType 'satellite') -Policy (Build-FakeMethodsPolicy -Setting $script:PhoneOff)
+            $result.IsRegistered | Should -BeTrue
+            $result.UsableMfaMethods | Should -Be 'Phone (satellite)'
+            $result.ReviewFlags | Should -Be @($script:UnknownFlag)
+        }
+
+        It 'a method whose setting is missing from the policy is counted, with a review flag' {
+            $result = Invoke-MethodSummary -Method @(Get-FakeMethod -Type 'fido2AuthenticationMethod') -Policy (Build-FakeMethodsPolicy -Remove 'Fido2')
+            $result.IsRegistered | Should -BeTrue
+            $result.ReviewFlags | Should -Be @('Method setting missing from the authentication methods policy – check method usability manually')
+            $result.Warnings[0] | Should -BeLike '*no fido2AuthenticationMethodConfiguration setting*'
+        }
+
+        It 'migration not complete (<State>) -> the migration flag, only when the verdict depends on a disabled method' -ForEach @(
+            @{ State = 'preMigration' }
+            @{ State = 'migrationInProgress' }
+        ) {
+            $policy = Build-FakeMethodsPolicy -MigrationState $State -Setting $script:PhoneOff
+            $phoneOnly = Invoke-MethodSummary -Method @($script:MobilePhone) -Policy $policy
+            $phoneOnly.IsRegistered | Should -BeFalse
+            $phoneOnly.ReviewFlags | Should -Be @($script:MigrationFlag)
+            # A usable method as well: the disabled phone does not decide the verdict.
+            $withAuthenticator = Invoke-MethodSummary -Method @($script:MobilePhone, (Get-FakeMethod -Type 'microsoftAuthenticatorAuthenticationMethod')) -Policy $policy
+            $withAuthenticator.IsRegistered | Should -BeTrue
+            $withAuthenticator.UnusableMfaMethods | Should -Be 'Phone (mobile)'
+            $withAuthenticator.ReviewFlags | Should -BeNullOrEmpty
+        }
+
+        It 'migration complete -> no migration flag' {
+            $result = Invoke-MethodSummary -Method @($script:MobilePhone) -Policy (Build-FakeMethodsPolicy -Setting $script:PhoneOff)
+            $result.ReviewFlags | Should -BeNullOrEmpty
+        }
+
+        It 'ConvertTo-MfaMethodsPolicy lists only groups of enabled settings the tool uses, never all_users' {
+            $policy = Build-FakeMethodsPolicy -Setting @{
+                Sms   = @{ includeTargets = @(Get-FakeTarget 'g-sms'); excludeTargets = @(Get-FakeTarget 'g-no-sms') }
+                Voice = @{ state = 'disabled'; includeTargets = @(Get-FakeTarget 'g-voice') }
+                Email = @{ includeTargets = @(Get-FakeTarget 'g-email') }
+                Fido2 = @{ includeTargets = @((Get-FakeTarget -Id 'u9' -TargetType 'user')) }
+            }
+            $result = InModuleScope MfaAuditTool -Parameters @{ P = $policy } { param($P) ConvertTo-MfaMethodsPolicy -Policy $P }
+            @($result.GroupIds | Sort-Object) | Should -Be @('g-no-sms', 'g-sms')
+            $result.MigrationState | Should -Be 'migrationComplete'
+            $result.Configurations.Keys | Should -Contain 'smsAuthenticationMethodConfiguration'
+        }
+
+        It 'ConvertTo-MfaMethodsPolicy stops when Graph returns no method settings' {
+            { InModuleScope MfaAuditTool { ConvertTo-MfaMethodsPolicy -Policy @{ id = 'authenticationMethodsPolicy'; authenticationMethodConfigurations = @() } } } |
+                Should -Throw -ExpectedMessage '*no authentication method settings*Nothing was changed*'
+            { InModuleScope MfaAuditTool { ConvertTo-MfaMethodsPolicy -Policy $null } } | Should -Throw -ExpectedMessage '*no authentication method settings*'
+        }
+    }
+
+    Describe 'Summary.txt method usability lines (pure)' {
+        BeforeAll {
+            # A minimal report row and tenant policy, with only what Get-MfaSummary reads.
+            function Get-SummaryRow {
+                param([string]$Usable = '', [string]$Unusable = '', [string]$Flag = '', [bool]$InScope = $true)
+                return [pscustomobject]@{
+                    InScope = $InScope; Verdict = 'Unprotected'; CaCoverage = 'None'; ReviewFlag = $Flag
+                    UsableMfaMethods = $Usable; UnusableMfaMethods = $Unusable
+                }
+            }
+            function Get-SummaryText {
+                param([object[]]$Row, [string]$MigrationState = 'migrationComplete', [datetime]$Today = '2026-12-16')
+                $tenantPolicy = [pscustomobject]@{
+                    SecurityDefaultsEnabled = $false; MfaPolicies = @(); ReportOnlyMfaPolicyNames = @()
+                    MethodsPolicy = [pscustomobject]@{ MigrationState = $MigrationState }
+                }
+                return InModuleScope MfaAuditTool -Parameters @{ R = $Row; T = $tenantPolicy; D = $Today } {
+                    param($R, $T, $D)
+                    $summary = Get-MfaSummary -Row $R -TenantPolicy $T -Today $D
+                    (Format-MfaSummary -Summary $summary -Title 'MFA report' -TenantDomain 'contoso-lab.onmicrosoft.com' -RunId 'x') -join "`n"
+                }
+            }
+            $script:SummaryRows = @(
+                Get-SummaryRow -Unusable 'Phone (mobile)'
+                Get-SummaryRow -Unusable 'Phone (mobile)' -InScope $false
+                Get-SummaryRow -Usable 'Phone (mobile)'
+                Get-SummaryRow -Usable 'Microsoft Authenticator' -Unusable 'Phone (mobile)'
+                Get-SummaryRow -Usable 'externalAuthenticationMethod (unknown type)' -Flag 'Unknown authentication method type – check method usability manually'
+                Get-SummaryRow
+            )
+        }
+
+        It 'counts users whose only registered MFA methods are disabled by policy, and users to check by hand' {
+            $text = Get-SummaryText -Row $script:SummaryRows
+            $text | Should -Match 'AUTHENTICATION METHODS POLICY'
+            $text | Should -Match 'Migration state\s+migrationComplete'
+            $text | Should -Match 'Only MFA methods disabled by policy\s+2\s+\(1 in scope;'
+            $text | Should -Match 'Method usability to check by hand\s+1\s+\(1 in scope;'
+            $text | Should -Not -Match 'WARNING'
+        }
+
+        It 'says so when the policy migration is not complete' {
+            $rows = @(Get-SummaryRow -Unusable 'Phone (mobile)' -Flag 'Authentication methods policy migration incomplete – check method usability manually')
+            $text = Get-SummaryText -Row $rows -MigrationState 'preMigration'
+            $text | Should -Match 'Migration state\s+preMigration'
+            $text | Should -Match 'WARNING: the migration to the authentication methods policy is not complete'
+            $text | Should -Match '1 user\(s\) whose verdict depends on such a'
+        }
+
+        It 'warns about phone-only users from 2027-02-01, the SMS and voice retirement, and not before' {
+            Get-SummaryText -Row $script:SummaryRows -Today '2027-01-31' | Should -Not -Match 'retired'
+            $text = Get-SummaryText -Row $script:SummaryRows -Today '2027-02-01'
+            $text | Should -Match 'WARNING: Microsoft-provided SMS and voice authentication is retired from 2027-02-01'
+            $text | Should -Match '1 user\(s\) \(1 in scope\)'
         }
     }
 
@@ -801,7 +1104,7 @@ Describe 'MfaAuditTool' {
 
             $csv = Get-LastRunFile -Name 'MfaReport.csv'
             $csv | Should -Not -BeNullOrEmpty
-            (Get-Content -LiteralPath $csv -TotalCount 1) | Should -Be '"UserPrincipalName","DisplayName","UserId","AccountEnabled","UserType","InScope","OutOfScopeReason","PerUserMfaState","MfaMethods","IsRegistered","SecurityDefaults","CaCoverage","CaPolicies","EnforcedBy","Verdict","ReviewFlag"'
+            (Get-Content -LiteralPath $csv -TotalCount 1) | Should -Be '"UserPrincipalName","DisplayName","UserId","AccountEnabled","UserType","InScope","OutOfScopeReason","PerUserMfaState","MfaMethods","UsableMfaMethods","UnusableMfaMethods","IsRegistered","SecurityDefaults","CaCoverage","CaPolicies","EnforcedBy","Verdict","ReviewFlag"'
 
             $rows = @(Import-Csv -LiteralPath $csv)
             $rows.Count | Should -Be 8
@@ -817,6 +1120,8 @@ Describe 'MfaAuditTool' {
             $byId['u3'].CaCoverage | Should -Be 'Partial'
             $byId['u3'].ReviewFlag | Should -Be 'Partial CA coverage - manual review'
             $byId['u3'].MfaMethods | Should -Be ''
+            $byId['u2'].UsableMfaMethods | Should -Be 'Phone (mobile)'
+            $byId['u2'].UnusableMfaMethods | Should -Be ''
             $byId['u4'].Verdict | Should -Be 'Registered, not enforced'
             $byId['u4'].CaCoverage | Should -Be 'None'
             $byId['u5'].Verdict | Should -Be 'Enforced, not registered'
@@ -864,6 +1169,73 @@ Describe 'MfaAuditTool' {
             $rows = @(Import-Csv -LiteralPath (Get-LastRunFile -Name 'MfaReport.csv'))
             @($rows | Where-Object { $_.EnforcedBy -notlike '*SecurityDefaults*' }).Count | Should -Be 0
             @($rows | Where-Object { $_.Verdict -in 'Registered, not enforced', 'Unprotected' }).Count | Should -Be 0
+        }
+
+        It 'reads the authentication methods policy once per run' {
+            $null = Invoke-ToolRun @{ Mode = 'Report' }
+            Should -Invoke Invoke-MfaGraphRequest -ModuleName MfaAuditTool -Times 1 -Exactly -ParameterFilter { $Method -eq 'GET' -and $Uri -eq 'v1.0/policies/authenticationMethodsPolicy' }
+            Get-LastRunLog | Should -Match 'Authentication methods policy: migration state migrationComplete'
+        }
+
+        It 'SMS and Voice disabled: a phone-only user under full CA is "Enforced, not registered"; Summary.txt counts the user' {
+            $script:Fake.MethodsPolicy = Build-FakeMethodsPolicy -Setting @{ Sms = @{ state = 'disabled' }; Voice = @{ state = 'disabled' } }
+            Invoke-ToolRun @{ Mode = 'Report'; ExclusionListPath = $script:Exclusions } | Should -Be 0
+            $bob = @(Import-Csv -LiteralPath (Get-LastRunFile -Name 'MfaReport.csv')) | Where-Object { $_.UserId -eq 'u2' }
+            $bob.Verdict | Should -Be 'Enforced, not registered'
+            $bob.IsRegistered | Should -Be 'False'
+            $bob.MfaMethods | Should -Be 'Phone'
+            $bob.UsableMfaMethods | Should -Be ''
+            $bob.UnusableMfaMethods | Should -Be 'Phone (mobile)'
+            $bob.ReviewFlag | Should -Be ''
+            $summary = Get-Content -LiteralPath (Get-LastRunFile -Name 'Summary.txt') -Raw
+            $summary | Should -Match 'Only MFA methods disabled by policy\s+1\s+\(1 in scope;'
+        }
+
+        It 'SMS enabled for a group: the group is looked up per user, and its phone-only member counts as registered' {
+            $script:Fake.MethodsPolicy = Build-FakeMethodsPolicy -Setting @{ Sms = @{ includeTargets = @(Get-FakeTarget 'g-sms') }; Voice = @{ state = 'disabled' } }
+            $script:Fake.GroupMembers['g-sms'] = @('u2')
+            $null = Invoke-ToolRun @{ Mode = 'Report' }
+            $bob = @(Import-Csv -LiteralPath (Get-LastRunFile -Name 'MfaReport.csv')) | Where-Object { $_.UserId -eq 'u2' }
+            $bob.Verdict | Should -Be 'Protected'
+            $bob.UsableMfaMethods | Should -Be 'Phone (mobile)'
+            Should -Invoke Invoke-MfaGraphRequest -ModuleName MfaAuditTool -Times 8 -Exactly -ParameterFilter { $Uri -like '*/checkMemberGroups' -and $Body.groupIds -contains 'g-sms' -and $Body.groupIds -contains 'g-pilot' }
+        }
+
+        It 'migration not complete: the phone-only user is flagged and Summary.txt says so' {
+            $script:Fake.MethodsPolicy = Build-FakeMethodsPolicy -MigrationState 'preMigration' -Setting @{ Sms = @{ state = 'disabled' }; Voice = @{ state = 'disabled' } }
+            $null = Invoke-ToolRun @{ Mode = 'Report' }
+            $rows = @(Import-Csv -LiteralPath (Get-LastRunFile -Name 'MfaReport.csv'))
+            ($rows | Where-Object { $_.UserId -eq 'u2' }).ReviewFlag | Should -Be 'Authentication methods policy migration incomplete – check method usability manually'
+            ($rows | Where-Object { $_.UserId -eq 'u3' }).ReviewFlag | Should -Be 'Partial CA coverage - manual review'
+            ($rows | Where-Object { $_.UserId -eq 'u1' }).ReviewFlag | Should -Not -Match 'migration'   # Authenticator is usable
+            $summary = Get-Content -LiteralPath (Get-LastRunFile -Name 'Summary.txt') -Raw
+            $summary | Should -Match 'Migration state\s+preMigration'
+            $summary | Should -Match 'WARNING: the migration to the authentication methods policy is not complete'
+            Should -Invoke Write-Warning -ModuleName MfaAuditTool -ParameterFilter { $Message -like '*migration is not complete (preMigration)*' }
+        }
+
+        It 'a review flag from CA and one from the methods policy are joined with "; "' {
+            $script:Fake.Methods['u3'] = @(@{ '@odata.type' = '#microsoft.graph.externalAuthenticationMethod'; id = 'ext-1' })
+            $null = Invoke-ToolRun @{ Mode = 'Report' }
+            $carol = @(Import-Csv -LiteralPath (Get-LastRunFile -Name 'MfaReport.csv')) | Where-Object { $_.UserId -eq 'u3' }
+            $carol.ReviewFlag | Should -Be 'Partial CA coverage - manual review; Unknown authentication method type – check method usability manually'
+            $carol.Verdict | Should -Be 'Registered, not enforced'
+            Should -Invoke Write-Warning -ModuleName MfaAuditTool -ParameterFilter { $Message -like "carol@*externalAuthenticationMethod (unknown type) is not a method type the tool knows*" }
+        }
+
+        It 'a failed read of the authentication methods policy stops the run: exit 1, no report' {
+            $script:Fake.MethodsPolicyError = 403
+            Invoke-ToolRun @{ Mode = 'Report' } | Should -Be 1
+            Get-LastRunFile -Name 'MfaReport.csv' | Should -BeNullOrEmpty
+            Get-LastRunLog | Should -Match 'Run stopped: Graph GET v1\.0/policies/authenticationMethodsPolicy failed\. HTTP 403'
+            Should -Invoke Disconnect-MgGraph -ModuleName MfaAuditTool -Times 1 -Exactly
+        }
+
+        It 'a methods policy reply without method settings stops the run: exit 1, no report' {
+            $script:Fake.MethodsPolicy = @{ id = 'authenticationMethodsPolicy'; policyMigrationState = 'migrationComplete' }
+            Invoke-ToolRun @{ Mode = 'Report' } | Should -Be 1
+            Get-LastRunFile -Name 'MfaReport.csv' | Should -BeNullOrEmpty
+            Get-LastRunLog | Should -Match 'Run stopped: Graph returned no authentication method settings'
         }
     }
 
@@ -936,6 +1308,7 @@ Describe 'MfaAuditTool' {
             $log[0].Mode | Should -Be 'EnforceUser'
             $log[0].Operator | Should -Be "admin@$($script:Domain)"
             Get-LastRunLog | Should -Match 'Done and verified'
+            Should -Invoke Invoke-MfaGraphRequest -ModuleName MfaAuditTool -Times 1 -Exactly -ParameterFilter { $Method -eq 'GET' -and $Uri -eq 'v1.0/policies/authenticationMethodsPolicy' }
         }
 
         It 'TC-07: ChangeLog.csv has the agreed columns and an ISO 8601 UTC timestamp, and appends across runs' {
@@ -1200,6 +1573,15 @@ Describe 'MfaAuditTool' {
             $log.Count | Should -Be 5
         }
 
+        It 'method usability changes verdicts only, not the targets: with SMS and Voice off the -WhatIf plan is the same' {
+            $script:Fake.MethodsPolicy = Build-FakeMethodsPolicy -Setting @{ Sms = @{ state = 'disabled' }; Voice = @{ state = 'disabled' } }
+            Invoke-ToolRun ($script:EnforceAll + @{ WhatIf = $true }) | Should -Be 0
+            @(Import-Csv -LiteralPath (Get-LastRunFile -Name 'WhatIf-*.csv')).UserId | Should -Be @('u1', 'u2', 'u7')
+            $erin = @(Import-Csv -LiteralPath (Get-LastRunFile -Name 'MfaReport.csv')) | Where-Object { $_.UserId -eq 'u5' }
+            $erin.Verdict | Should -Be 'Enforced, not registered'
+            $erin.UnusableMfaMethods | Should -Be 'Phone (mobile)'
+        }
+
         It 'TC-11: a wrong typed domain ("<Answer>") cancels the run with no change' -ForEach @(
             @{ Answer = 'contoso.com' }
             @{ Answer = '' }
@@ -1220,6 +1602,8 @@ Describe 'MfaAuditTool' {
             Mock Read-Host -ModuleName MfaAuditTool -MockWith { "  $($script:Domain.ToUpper()) " }
 
             Invoke-ToolRun $script:EnforceAll | Should -Be 0
+            # The authentication methods policy is read in the before and in the after read.
+            Should -Invoke Invoke-MfaGraphRequest -ModuleName MfaAuditTool -Times 2 -Exactly -ParameterFilter { $Method -eq 'GET' -and $Uri -eq 'v1.0/policies/authenticationMethodsPolicy' }
 
             # Exactly the three targets were changed, each to 'enforced'.
             Should -Invoke Invoke-MfaGraphRequest -ModuleName MfaAuditTool -Times 3 -Exactly -ParameterFilter { $Method -eq 'PATCH' }
@@ -1369,6 +1753,19 @@ Describe 'MfaAuditTool' {
             $ast = [System.Management.Automation.Language.Parser]::ParseFile($script:Entry.Source, [ref]$null, [ref]$null)
             $outputParam = $ast.ParamBlock.Parameters | Where-Object { $_.Name.VariablePath.UserPath -eq 'OutputPath' }
             $outputParam.DefaultValue.Value | Should -Be '.\MfaAuditTool-Output'
+        }
+
+        It 'starts <Name> with the project header, version 1.1.0 of 2026-12-16' -ForEach @(
+            @{ Name = 'MfaAuditTool.psm1' }
+            @{ Name = 'Invoke-MfaAuditTool.ps1' }
+            @{ Name = 'tests/MfaAuditTool.Tests.ps1' }
+        ) {
+            $lines = @(Get-Content -LiteralPath (Join-Path -Path $PSScriptRoot -ChildPath '..' -AdditionalChildPath $Name) -TotalCount 7)
+            $lines | Should -Be @('<#', '.SYNOPSIS', '    MFA Audit Tool', '    Version 1.1.0', '    2026-12-16', '    Author: Elias Karam', '    Academic project — lab use only.')
+        }
+
+        It 'has the same version in the headers and in $Script:ToolVersion' {
+            InModuleScope MfaAuditTool { $Script:ToolVersion } | Should -Be '1.1.0'
         }
     }
 }
