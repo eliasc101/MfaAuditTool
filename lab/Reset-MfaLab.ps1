@@ -1,15 +1,16 @@
 ﻿<#
 .SYNOPSIS
     MFA Audit Tool — Lab harness
-    Version 1.0.0
-    2026-12-15
+    Version 1.1.0
+    2026-12-16
     Author: Elias Karam
     Academic project — lab use only.
 
     Reset-MfaLab.ps1 - Brings the isolated Microsoft 365 lab tenant back to the
     lab table: every tagged user's per-user MFA state, methods, roles and group
     membership, the lab groups, named location and Conditional Access policies,
-    and the chosen scenario. Safe to run again and again.
+    SMS in the authentication methods policy, and the chosen scenario. Safe to
+    run again and again.
 
 .DESCRIPTION
     A test harness for the MFA Audit Tool, separate from the tool itself. Run it
@@ -32,6 +33,19 @@
         - Groups LAB-CA-MFA-Full and LAB-CA-MFA-Partial: missing table members are
           added and other LAB users are removed. A member that is NOT a lab user
           is only reported, never removed.
+        - Group LAB-SMS-Methods: exactly the lab users with a phone (lab.protected,
+          lab.registered, lab.ca.full). Other lab users are removed, and so is
+          every member that is NOT a lab user, each as its own planned change:
+          the ONE exception to "untagged objects are only reported", because
+          membership of this group turns SMS on for an account. Only the
+          membership is removed, never the account. If the signed-in admin is a
+          member, the run stops (exit 1) and changes nothing.
+        - SMS in the authentication methods policy (both scenarios): set back to
+          enabled for LAB-SMS-Methods only, "Enable first factor sign-in" off, no
+          exclusions. The target is changed first and read back, then the state
+          (read back too); a target that does not read back stops the run
+          before SMS is turned on, and the admin center steps are printed. No
+          other authentication method is ever changed.
         - Scenario ConditionalAccess (default): Security Defaults OFF; LAB-Office
           set back to 203.0.113.0/24, not trusted; each lab policy that differs
           from its definition is deleted and re-created; duplicates and other
@@ -41,8 +55,8 @@
         - Writes exclusions.lab.csv and appends every step to ResetLog.txt
           (lab\output; no passwords in the log).
     Warnings (reported, nothing changed): tagged users not in the table, groups or
-    locations with duplicate names, untagged members in lab groups, CA policies
-    that are not lab policies but are ON.
+    locations with duplicate names, untagged members in LAB-CA-MFA-Full and
+    LAB-CA-MFA-Partial, CA policies that are not lab policies but are ON.
 
     SAFETY (nothing is changed before all of these pass)
         1. -LabTenantDomain must be a <name>.onmicrosoft.com domain.
@@ -54,25 +68,32 @@
         4. Stops if the tenant has more than 50 users (a real tenant would).
         5. Stops unless the signed-in admin holds Global Administrator (active).
         6. Stops if a lab UPN belongs to the signed-in admin or an untagged user.
-        7. Shows every planned change (a loud banner before Security Defaults is
-           turned off or on). -WhatIf stops here. Otherwise you must TYPE the lab
-           domain; anything else cancels with no change. There is no -Force.
-        8. Changes are made in order and the run stops at the first failure; run
+        7. Stops if the signed-in admin is a member of LAB-SMS-Methods.
+        8. Shows every planned change (a loud banner before Security Defaults is
+           turned off or on, and before SMS is changed, with its before -> after
+           setting). -WhatIf stops here. Otherwise you must TYPE the lab domain;
+           anything else cancels with no change. There is no -Force.
+        9. Changes are made in order and the run stops at the first failure; run
            Reset again to finish.
     Only tagged objects are ever changed: users with companyName MfaLabSeed and
-    groups, named locations and CA policies whose name starts with "LAB-". The
-    signed-in admin is never changed, even if tagged. The one tenant-wide change
-    is Security Defaults, and only when the scenario needs it.
+    groups, named locations and CA policies whose name starts with "LAB-" (plus
+    the membership of non-lab members in LAB-SMS-Methods, see above). The
+    signed-in admin is never changed, even if tagged. The tenant-wide changes are
+    Security Defaults (only when the scenario needs it) and SMS in the
+    authentication methods policy (for LAB-SMS-Methods only).
 
-    DELEGATED GRAPH SCOPES (least privileged, checked on Microsoft Learn 2026-12-15)
+    DELEGATED GRAPH SCOPES (least privileged, checked on Microsoft Learn 2026-12-15;
+    the SMS calls checked 2026-12-16)
         User.Read                               tenant, signed-in admin, admin's roles
         User.Read.All                           list users (companyName, accountEnabled)
         User.Create                             re-create missing users
         User.EnableDisableAccount.All           block/allow sign-in
         UserAuthenticationMethod.ReadWrite.All  list, add (phone) and delete methods
         Policy.Read.All                         read per-user MFA, Security Defaults,
-                                                CA policies, named locations
-        Policy.ReadWrite.AuthenticationMethod   set per-user MFA (beta endpoint)
+                                                CA policies, named locations, the
+                                                authentication methods policy
+        Policy.ReadWrite.AuthenticationMethod   set per-user MFA (beta endpoint);
+                                                set SMS in the methods policy
         Group.ReadWrite.All                     create and list groups
         GroupMember.ReadWrite.All               list, add and remove group members
         Policy.ReadWrite.ConditionalAccess      CA policies, named location, and
@@ -86,6 +107,10 @@
     UserAuthenticationMethod.ReadWrite.All: the add-phone page lists
     UserAuthMethod-Phone.ReadWrite first, but that one covers only the signed-in
     user's own phone methods, and the lab changes other users.
+    Authentication methods policy: the GET page lists
+    Policy.Read.AuthenticationMethod as least privileged, and
+    "Policy.ReadWrite.AuthenticationMethod, Policy.Read.All" as higher. Both of
+    those are asked for anyway (see above), so no scope is added for SMS.
 
 .PARAMETER LabTenantDomain
     The lab tenant's INITIAL domain, for example CascadeRidgeLab.onmicrosoft.com.
