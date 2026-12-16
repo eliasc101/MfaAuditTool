@@ -1371,6 +1371,39 @@ Describe 'MfaLab' {
             ($report | Where-Object { $_.UserPrincipalName -like 'lab.ca.partial@*' }).CaCoverage | Should -Be 'Partial'
         }
 
+        It 'FF-1: with SMS still off (the state before harness 1.1.0), the tool does not count the lab phones; Reset brings back the README table' {
+            # SMS as in a new trial: disabled, targets all users.
+            $script:Fake.MethodsPolicy.Configurations['Sms'] = Get-FakeSmsDefault
+            Invoke-ToolRun -Mode Report -SignInAs 'op.reader' | Should -Be 0
+            $verdicts = Get-ToolVerdict
+            $verdicts['lab.protected'] | Should -Be 'Enforced, not registered'
+            $verdicts['lab.ca.full'] | Should -Be 'Enforced, not registered'
+            $verdicts['lab.registered'] | Should -Be 'Unprotected'
+            foreach ($prefix in @($script:ExpectedConditionalAccess.Keys | Where-Object { $_ -notin 'lab.protected', 'lab.ca.full', 'lab.registered' })) {
+                $verdicts[$prefix] | Should -Be $script:ExpectedConditionalAccess[$prefix] -Because $prefix
+            }
+            $report = @(Import-Csv -LiteralPath (Get-ToolFile -Name 'MfaReport.csv'))
+            foreach ($prefix in 'lab.protected', 'lab.ca.full', 'lab.registered') {
+                $row = $report | Where-Object { $_.UserPrincipalName -like "$prefix@*" }
+                $row.MfaMethods | Should -Be 'Phone' -Because $prefix
+                $row.UsableMfaMethods | Should -Be '' -Because $prefix
+                $row.UnusableMfaMethods | Should -Be 'Phone (mobile)' -Because $prefix
+            }
+            Get-Content -LiteralPath (Get-ToolFile -Name 'Summary.txt') -Raw | Should -Match 'Only MFA methods disabled by policy\s+3\s+\(3 in scope;'
+
+            # Reset turns SMS on for LAB-SMS-Methods; the tool is back to the README table.
+            Invoke-LabRun | Should -Be 0
+            Invoke-ToolRun -Mode Report -SignInAs 'op.reader' | Should -Be 0
+            $verdicts = Get-ToolVerdict
+            foreach ($prefix in $script:ExpectedConditionalAccess.Keys) {
+                $verdicts[$prefix] | Should -Be $script:ExpectedConditionalAccess[$prefix] -Because $prefix
+            }
+            $report = @(Import-Csv -LiteralPath (Get-ToolFile -Name 'MfaReport.csv'))
+            foreach ($prefix in 'lab.protected', 'lab.ca.full', 'lab.registered') {
+                ($report | Where-Object { $_.UserPrincipalName -like "$prefix@*" }).UsableMfaMethods | Should -Be 'Phone (mobile)' -Because $prefix
+            }
+        }
+
         It 'the tool''s EnforceAll -WhatIf as op.policyadmin targets exactly lab.registered, lab.unprotected1 and lab.unprotected2' {
             Invoke-ToolRun -Mode EnforceAll -SignInAs 'op.policyadmin' -DryRun | Should -Be 0
 
