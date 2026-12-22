@@ -1,8 +1,8 @@
 ﻿<#
 .SYNOPSIS
     MFA Audit Tool
-    Version 1.1.0
-    2026-12-16
+    Version 1.1.1
+    2026-12-22
     Author: Elias Karam
     Academic project — lab use only.
 
@@ -52,10 +52,11 @@
                      read permissions and makes no change.
         EnforceUser  Sets per-user MFA for ONE user (-UserPrincipalName) to
                      -TargetState (default Enforced). Also used to restore a user
-                     (see RESTORE below).
+                     (see RESTORE below). Requires -ExclusionListPath.
         EnforceAll   Sets per-user MFA to Enforced for every in-scope user who is not
                      already protected by per-user MFA, Security Defaults or
                      Conditional Access, and who is not on the exclusion list.
+                     Requires -ExclusionListPath.
                      Shows the list first, then asks you to type the tenant's
                      default domain to confirm. That confirmation cannot be skipped.
 
@@ -107,9 +108,12 @@
             MFA (full or partial coverage) is skipped with a warning.
         Restoring a user to Disabled is allowed in both cases, with a warning.
       - Exclusions. Users on the exclusion list (-ExclusionListPath) are never
-        changed. EnforceUser refuses an excluded user. EnforceAll requires an
-        exclusion list (break-glass and service accounts belong on it); an empty
-        list is allowed, with a warning.
+        changed. EnforceUser and EnforceAll both require an exclusion list
+        (break-glass and service accounts belong on it), EnforceUser also for a
+        restore (-TargetState Disabled or Enabled). Without it the tool stops
+        before sign-in with exit code 1 and reads or changes nothing.
+        EnforceUser refuses an excluded user. An empty list is allowed, with a
+        warning. Report may run without a list.
       - Snapshot first. Before any change, the current state of every user about to
         be changed is saved to Snapshot-<RunId>.csv. Every change (and skip) is
         appended to ChangeLog.csv.
@@ -128,7 +132,8 @@
         Snapshot-<RunId>.csv first, with each user's PerUserMfaState BEFORE the
         change. To restore a user, run EnforceUser with -TargetState set to the
         PerUserMfaState in the snapshot (disabled -> Disabled, enabled -> Enabled,
-        enforced -> Enforced). Do this for each user to restore; try -WhatIf first.
+        enforced -> Enforced), and with -ExclusionListPath (required, as for every
+        EnforceUser run). Do this for each user to restore; try -WhatIf first.
         A restore to Disabled prints a warning: it is meant only for restoring a
         user from a snapshot.
 
@@ -161,8 +166,9 @@
 
 .PARAMETER ExclusionListPath
     CSV file with the columns UserPrincipalName,Reason. Users on it are reported
-    as out of scope and are never changed. Optional for Report and EnforceUser,
-    REQUIRED for EnforceAll. See samples\exclusions.sample.csv.
+    as out of scope and are never changed. REQUIRED for EnforceUser (restores
+    included) and EnforceAll; optional for Report. See
+    samples\exclusions.sample.csv.
 
 .PARAMETER OutputPath
     Root folder for all output: any folder you can write to. It is created if it
@@ -183,15 +189,15 @@
     a device code.
 
 .EXAMPLE
-    .\Invoke-MfaAuditTool.ps1 -Mode EnforceUser -TenantId contoso-lab.onmicrosoft.com -UserPrincipalName adele@contoso-lab.onmicrosoft.com -WhatIf
+    .\Invoke-MfaAuditTool.ps1 -Mode EnforceUser -TenantId contoso-lab.onmicrosoft.com -UserPrincipalName adele@contoso-lab.onmicrosoft.com -ExclusionListPath .\exclusions.csv -WhatIf
     Dry run for one user: shows what would change and changes nothing.
 
 .EXAMPLE
-    .\Invoke-MfaAuditTool.ps1 -Mode EnforceUser -TenantId contoso-lab.onmicrosoft.com -UserPrincipalName adele@contoso-lab.onmicrosoft.com
+    .\Invoke-MfaAuditTool.ps1 -Mode EnforceUser -TenantId contoso-lab.onmicrosoft.com -UserPrincipalName adele@contoso-lab.onmicrosoft.com -ExclusionListPath .\exclusions.csv
     Sets per-user MFA for Adele to Enforced, then reads it back to verify.
 
 .EXAMPLE
-    .\Invoke-MfaAuditTool.ps1 -Mode EnforceUser -TenantId contoso-lab.onmicrosoft.com -UserPrincipalName adele@contoso-lab.onmicrosoft.com -TargetState Disabled
+    .\Invoke-MfaAuditTool.ps1 -Mode EnforceUser -TenantId contoso-lab.onmicrosoft.com -UserPrincipalName adele@contoso-lab.onmicrosoft.com -TargetState Disabled -ExclusionListPath .\exclusions.csv
     RESTORE: sets Adele back to Disabled, because her row in Snapshot-<RunId>.csv
     says PerUserMfaState = disabled.
 

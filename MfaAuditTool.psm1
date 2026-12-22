@@ -1,8 +1,8 @@
 ﻿<#
 .SYNOPSIS
     MFA Audit Tool
-    Version 1.1.0
-    2026-12-16
+    Version 1.1.1
+    2026-12-22
     Author: Elias Karam
     Academic project — lab use only.
 
@@ -50,7 +50,7 @@ $ErrorActionPreference = 'Stop'
 # =============================================================================
 
 # Keep in sync with "Version" in the header of every file of this tool.
-$Script:ToolVersion = '1.1.0'
+$Script:ToolVersion = '1.1.1'
 
 # -----------------------------------------------------------------------------
 # Microsoft Graph permissions (delegated scopes) asked for at sign-in, per mode.
@@ -86,6 +86,12 @@ $Script:ToolVersion = '1.1.0'
 #       among the higher ones (checked 2026-12-16). The tool already holds
 #       Policy.Read.All for the reads above, so it asks for no new scope.
 #       https://learn.microsoft.com/graph/api/authenticationmethodspolicy-get?view=graph-rest-1.0
+#       GET /policies/authenticationMethodsPolicy?$select=policyMigrationState
+#       (version 1.1.1): the same call, asking for the migration state by name.
+#       Same permission. The page says the method "doesn't support any optional
+#       query parameters", but its example reply suggests $select; if Graph
+#       refuses this read (HTTP 400), the tool uses the full reply's value
+#       (checked 2026-12-22).
 #   GroupMember.Read.All
 #       POST /users/{id}/checkMemberGroups. The page lists "User.ReadBasic.All and
 #       GroupMember.Read.All" as least privileged; this tool already holds
@@ -190,7 +196,8 @@ $Script:NonMfaMethodTypes = @(
 #   - its includeTargets has all_users, the user, or a group the user is in, and
 #   - its excludeTargets has none of these.
 # The policy is read once per tenant read (Report, and the before/after reads
-# of EnforceUser and EnforceAll):
+# of EnforceUser and EnforceAll), plus one explicit read of its migration state
+# (version 1.1.1, see Get-MfaMethodsPolicy):
 #   GET /policies/authenticationMethodsPolicy - authenticationMethodConfigurations
 #   are "Automatically expanded on GET". Pages checked 2026-12-16:
 #   https://learn.microsoft.com/graph/api/authenticationmethodspolicy-get?view=graph-rest-1.0
@@ -227,10 +234,20 @@ $Script:PhoneTypeConfigurations = @{
     office          = @('voiceAuthenticationMethodConfiguration')
 }
 
-# Only this policyMigrationState means the legacy MFA and SSPR policies are
-# ignored. preMigration and migrationInProgress: "legacy policies are respected",
-# so a method this policy disables may still work through them.
+# policyMigrationState of the authentication methods policy (v1.0 resource
+# authenticationMethodsPolicy). migrationComplete: "legacy policies are
+# ignored". preMigration and migrationInProgress: "legacy policies are
+# respected", so a method this policy disables may still work through them.
+# Any other value (unknownFutureValue: "Do not use"), or no value at all, is
+# "unknown": the tool then neither warns nor flags (see Get-MfaMigrationStatus).
 $Script:MethodsPolicyMigrationComplete = 'migrationComplete'
+$Script:MethodsPolicyMigrationIncomplete = @('preMigration', 'migrationInProgress')
+
+# The explicit read of the migration state (single quotes: $select is literal).
+# Graph has been seen to leave policyMigrationState out of the full GET reply,
+# so the tool also asks for it by name. v1.0 documents the property; beta is
+# not needed.
+$Script:MethodsPolicyMigrationStateUri = 'v1.0/policies/authenticationMethodsPolicy?$select=policyMigrationState'
 
 # ReviewFlag texts for method usability. The tool never guesses silently: when
 # it cannot tell whether a method is usable, it counts the method (so the user
@@ -661,8 +678,15 @@ function Test-MfaRunParameter {
     if ($Mode -ne 'EnforceUser' -and $TargetStateGiven) {
         '-TargetState is only used with -Mode EnforceUser.'
     }
+    # Both change modes need the exclusion list, so an excluded account (such as
+    # a break-glass account) can never be changed because the list was left
+    # out. For EnforceUser this includes restores (-TargetState Disabled or
+    # Enabled). Report may run without it.
     if ($Mode -eq 'EnforceAll' -and -not $ExclusionListPath) {
         '-ExclusionListPath is required with -Mode EnforceAll. Use an exclusion list with your break-glass and service accounts (see samples\exclusions.sample.csv).'
+    }
+    if ($Mode -eq 'EnforceUser' -and -not $ExclusionListPath) {
+        '-ExclusionListPath is required with -Mode EnforceUser, also for a restore (-TargetState Disabled or Enabled). Use an exclusion list with your break-glass and service accounts (see samples\exclusions.sample.csv).'
     }
     if ($ExclusionListPath -and -not (Test-Path -LiteralPath $ExclusionListPath -PathType Leaf)) {
         "Exclusion list not found: $ExclusionListPath"
@@ -1058,17 +1082,29 @@ function Get-MfaCaCoverage {
 }
 
 # Turns the Graph reply of GET /policies/authenticationMethodsPolicy into what
-# Get-MfaMethodSummary needs. Pure. Returns:
-#   MigrationState  policyMigrationState as Graph gives it
-#   Configurations  method settings by type (without "#microsoft.graph.")
-#   GroupIds        groups that the ENABLED settings the tool uses include or
-#                   exclude (all_users is not a group ID and is left out)
+# Get-MfaMethodSummary needs. Pure.
+#   -Policy               the full reply (method settings are expanded on GET)
+#   -MigrationStateReply  the reply of the explicit read
+#                         GET ...?$select=policyMigrationState, or $null when
+#                         Graph refused that read
+# Returns:
+#   MigrationState        policyMigrationState as Graph gives it: from the
+#                         explicit read when it has a value, else from the full
+#                         reply; '' when neither has one (missing or null)
+#   MigrationStateSource  where the value came from: 'select', 'policy' or ''
+#   MigrationStatus       Complete, Incomplete or Unknown (Get-MfaMigrationStatus)
+#   Configurations        method settings by type (without "#microsoft.graph.")
+#   GroupIds              groups that the ENABLED settings the tool uses include
+#                         or exclude (all_users is not a group ID and is left out)
 # A reply without any method setting stops the run: without the policy the
 # tool cannot tell which registered methods users may use.
 function ConvertTo-MfaMethodsPolicy {
     [CmdletBinding()]
     [OutputType([pscustomobject])]
-    param([AllowNull()][object]$Policy)
+    param(
+        [AllowNull()][object]$Policy,
+        [AllowNull()][object]$MigrationStateReply
+    )
 
     $configurations = @{}
     foreach ($configuration in @(Get-MfaList -InputObject $Policy -Path 'authenticationMethodConfigurations')) {
@@ -1100,11 +1136,59 @@ function ConvertTo-MfaMethodsPolicy {
         }
     }
 
-    return [pscustomobject]@{
-        MigrationState = [string](Get-MfaValue -InputObject $Policy -Path 'policyMigrationState')
-        Configurations = $configurations
-        GroupIds       = $groupIds.ToArray()
+    # The migration state: the explicit read first, then the full reply.
+    $migrationState = ''
+    $migrationStateSource = ''
+    foreach ($source in @(@{ Name = 'select'; Reply = $MigrationStateReply }, @{ Name = 'policy'; Reply = $Policy })) {
+        $value = [string](Get-MfaValue -InputObject $source.Reply -Path 'policyMigrationState')
+        if (-not [string]::IsNullOrWhiteSpace($value)) {
+            $migrationState = $value.Trim()
+            $migrationStateSource = $source.Name
+            break
+        }
     }
+
+    return [pscustomobject]@{
+        MigrationState       = $migrationState
+        MigrationStateSource = $migrationStateSource
+        MigrationStatus      = Get-MfaMigrationStatus -State $migrationState
+        Configurations       = $configurations
+        GroupIds             = $groupIds.ToArray()
+    }
+}
+
+# Classifies a policyMigrationState value. Pure. Returns:
+#   Complete    migrationComplete: the legacy policies are ignored
+#   Incomplete  preMigration or migrationInProgress: the legacy policies are
+#               respected, so the tool warns and flags (see Get-MfaMethodSummary)
+#   Unknown     no value (missing or null), or a value the tool does not know,
+#               such as unknownFutureValue: no warning and no ReviewFlag
+# Graph enum values are compared without regard to case (the property's
+# description on Learn writes "premigration", its example "preMigration").
+function Get-MfaMigrationStatus {
+    [CmdletBinding()]
+    [OutputType([string])]
+    param([AllowNull()][AllowEmptyString()][string]$State)
+
+    if ([string]::IsNullOrWhiteSpace($State)) { return 'Unknown' }
+    $value = $State.Trim()
+    if ($value -eq $Script:MethodsPolicyMigrationComplete) { return 'Complete' }
+    if ($value -in $Script:MethodsPolicyMigrationIncomplete) { return 'Incomplete' }
+    return 'Unknown'
+}
+
+# The migration state as one log / Summary.txt text. Pure.
+#   preMigration (and every other known value)  ->  preMigration
+#   no value                                    ->  unknown
+#   a value the tool does not know              ->  unknown (Graph returned 'x')
+function Format-MfaMigrationState {
+    [CmdletBinding()]
+    [OutputType([string])]
+    param([AllowNull()][AllowEmptyString()][string]$State)
+
+    if ((Get-MfaMigrationStatus -State $State) -ne 'Unknown') { return $State.Trim() }
+    if ([string]::IsNullOrWhiteSpace($State)) { return 'unknown' }
+    return "unknown (Graph returned '$($State.Trim())')"
 }
 
 # True when ONE method setting of the authentication methods policy lets the
@@ -1230,8 +1314,9 @@ function Get-MfaMethodSummary {
     }
 
     $onlyDisabled = $usable.Count -eq 0 -and $unusable.Count -gt 0
-    if ($onlyDisabled -and $MethodsPolicy.MigrationState -ne $Script:MethodsPolicyMigrationComplete) {
+    if ($onlyDisabled -and (Get-MfaMigrationStatus -State $MethodsPolicy.MigrationState) -eq 'Incomplete') {
         # The legacy MFA/SSPR policies may still allow what this policy disables.
+        # Not when the state is unknown: the tool flags only what Graph reports.
         $flags.Add($Script:MethodReviewFlag.Migration)
     }
 
@@ -1410,6 +1495,9 @@ function Get-MfaSummary {
         $coverage = [Math]::Round(100 * $covered / $inScope.Count, 1)
     }
 
+    # policyMigrationState ('' when Graph gave none) and its status.
+    $migrationState = [string](Get-MfaValue -InputObject $TenantPolicy -Path 'MethodsPolicy.MigrationState')
+
     return [pscustomobject]@{
         TotalUsers                 = $Row.Count
         InScopeUsers               = $inScope.Count
@@ -1420,7 +1508,8 @@ function Get-MfaSummary {
         ReportOnlyMfaPolicies      = @($TenantPolicy.ReportOnlyMfaPolicyNames)
         PartialCaUsers             = @($Row | Where-Object { $_.CaCoverage -eq 'Partial' }).Count
         PartialCaUsersInScope      = @($inScope | Where-Object { $_.CaCoverage -eq 'Partial' }).Count
-        MethodsPolicyMigration     = [string](Get-MfaValue -InputObject $TenantPolicy -Path 'MethodsPolicy.MigrationState')
+        MethodsPolicyMigration     = $migrationState
+        MigrationStatus            = Get-MfaMigrationStatus -State $migrationState
         OnlyDisabledUsers          = @($Row | Where-Object $onlyDisabled).Count
         OnlyDisabledUsersInScope   = @($inScope | Where-Object $onlyDisabled).Count
         CheckUsabilityUsers        = @($Row | Where-Object $usabilityFlagged).Count
@@ -1479,10 +1568,10 @@ function Format-MfaSummary {
     '  Users with Partial CA coverage       {0,6}   ({1} in scope; see ReviewFlag in the report)' -f $Summary.PartialCaUsers, $Summary.PartialCaUsersInScope
     ''
     'AUTHENTICATION METHODS POLICY'
-    '  Migration state                      {0}' -f $(if ($Summary.MethodsPolicyMigration) { $Summary.MethodsPolicyMigration } else { '(not given by Graph)' })
+    '  Migration state                      {0}' -f (Format-MfaMigrationState -State $Summary.MethodsPolicyMigration)
     '  Only MFA methods disabled by policy  {0,6}   ({1} in scope; registered, but none usable: IsRegistered False)' -f $Summary.OnlyDisabledUsers, $Summary.OnlyDisabledUsersInScope
     '  Method usability to check by hand    {0,6}   ({1} in scope; see ReviewFlag in the report)' -f $Summary.CheckUsabilityUsers, $Summary.CheckUsabilityUsersInScope
-    if ($Summary.MethodsPolicyMigration -ne $Script:MethodsPolicyMigrationComplete) {
+    if ($Summary.MigrationStatus -eq 'Incomplete') {
         '  WARNING: the migration to the authentication methods policy is not complete. Until it'
         '  is, "legacy policies are respected": the legacy MFA and SSPR policies may still let'
         '  users use a method this policy disables. {0} user(s) whose verdict depends on such a' -f $Summary.MigrationFlagUsers
@@ -1603,18 +1692,40 @@ function Get-MfaEnforcementTarget {
 # Reads the authentication methods policy (method settings are expanded on GET)
 # and logs each method setting the tool uses. A read error stops the run, like
 # every other read: method usability is never guessed.
+# The migration state is also read on its own, with
+# $select=policyMigrationState, because Graph has been seen to leave it out of
+# the full reply. Learn says this GET "doesn't support any optional query
+# parameters", so a refusal of that read (HTTP 400) is not an error: the value
+# of the full reply is used, or the state is unknown. Any other error stops.
 function Get-MfaMethodsPolicy {
     [CmdletBinding()]
     [OutputType([pscustomobject])]
     param()
 
     $reply = Invoke-MfaGraphRequest -Method GET -Uri $Script:MethodsPolicyUri
-    $policy = ConvertTo-MfaMethodsPolicy -Policy $reply
 
-    $state = if ($policy.MigrationState) { $policy.MigrationState } else { '(not given)' }
-    Write-RunLog -Message "Authentication methods policy: migration state $state."
-    if ($policy.MigrationState -ne $Script:MethodsPolicyMigrationComplete) {
-        Write-RunLog -Level Warning -Message "The authentication methods policy migration is not complete ($state): the legacy MFA and SSPR policies may still allow a method this policy disables. Users whose verdict depends on such a method get a ReviewFlag."
+    $stateReply = $null
+    try {
+        $stateReply = Invoke-MfaGraphRequest -Method GET -Uri $Script:MethodsPolicyMigrationStateUri
+    }
+    catch {
+        if ((Get-MfaGraphStatusCode -ErrorRecord $_) -ne 400) { throw }
+        Write-RunLog -Level Detail -Message "Graph refused the explicit read of the migration state; using the full policy reply. $($_.Exception.Message)"
+    }
+
+    $policy = ConvertTo-MfaMethodsPolicy -Policy $reply -MigrationStateReply $stateReply
+
+    # INFO for every value; the WARNING only for a migration Graph reports as
+    # not complete (preMigration, migrationInProgress). Unknown: INFO only.
+    Write-RunLog -Message "Authentication methods policy migration state: $(Format-MfaMigrationState -State $policy.MigrationState)"
+    $source = switch ($policy.MigrationStateSource) {
+        'select' { 'the explicit read (GET policies/authenticationMethodsPolicy?$select=policyMigrationState)' }
+        'policy' { 'the full policy reply (GET policies/authenticationMethodsPolicy)' }
+        default { 'neither read: Graph returned no value (missing or null)' }
+    }
+    Write-RunLog -Level Detail -Message "Migration state source: $source"
+    if ($policy.MigrationStatus -eq 'Incomplete') {
+        Write-RunLog -Level Warning -Message "The authentication methods policy migration is not complete ($($policy.MigrationState)): the legacy MFA and SSPR policies may still allow a method this policy disables. Users whose verdict depends on such a method get a ReviewFlag."
     }
     foreach ($type in ($policy.Configurations.Keys | Sort-Object)) {
         $configuration = $policy.Configurations[$type]

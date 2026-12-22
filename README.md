@@ -1,6 +1,6 @@
 # MFA Audit Tool
 
-Version 1.1.0 · 2026-12-16 · Author: Elias Karam
+Version 1.1.1 · 2026-12-22 · Author: Elias Karam
 
 **Academic project — lab use only.**
 
@@ -52,6 +52,7 @@ policy lets the user use (version 1.1.0); see
 - [Lab setup](#lab-setup)
 - [Running the tests](#running-the-tests)
 - [Known limitations](#known-limitations)
+- [Changelog](#changelog)
 
 ---
 
@@ -156,6 +157,11 @@ already holds `Policy.Read.All` for the reads above, so it uses that rather than
 asking for one more scope. The same page lists Global Reader and Authentication
 Policy Administrator as supported roles, so the roles above do not change.
 
+Version 1.1.1 adds **no scope** either. It also reads
+`GET /policies/authenticationMethodsPolicy?$select=policyMigrationState` (the
+same v1.0 call, asking for the migration state by name; see
+[Migration state](#migration-state)), which needs the same permission.
+
 ## How to run each mode
 
 Run from the tool folder in PowerShell 7. Use `-UseDeviceCode` on any mode to
@@ -172,19 +178,24 @@ sign in with a code instead of a browser window.
 
 ### 2. EnforceUser (one user)
 
+`-ExclusionListPath` is **required** (version 1.1.1), for every `-TargetState`,
+restores included. Without it the tool stops before sign-in with exit code 1
+and reads or changes nothing. A user on the list is refused by name.
+
 ```powershell
 # Dry run: shows what would change, changes nothing
-.\Invoke-MfaAuditTool.ps1 -Mode EnforceUser -TenantId contoso-lab.onmicrosoft.com -UserPrincipalName adele@contoso-lab.onmicrosoft.com -WhatIf
+.\Invoke-MfaAuditTool.ps1 -Mode EnforceUser -TenantId contoso-lab.onmicrosoft.com -UserPrincipalName adele@contoso-lab.onmicrosoft.com -ExclusionListPath .\exclusions.csv -WhatIf
 
 # Set Adele to Enforced (the default -TargetState), then read it back to verify
-.\Invoke-MfaAuditTool.ps1 -Mode EnforceUser -TenantId contoso-lab.onmicrosoft.com -UserPrincipalName adele@contoso-lab.onmicrosoft.com
+.\Invoke-MfaAuditTool.ps1 -Mode EnforceUser -TenantId contoso-lab.onmicrosoft.com -UserPrincipalName adele@contoso-lab.onmicrosoft.com -ExclusionListPath .\exclusions.csv
 
 # Enabled instead of Enforced
-.\Invoke-MfaAuditTool.ps1 -Mode EnforceUser -TenantId contoso-lab.onmicrosoft.com -UserPrincipalName adele@contoso-lab.onmicrosoft.com -TargetState Enabled
+.\Invoke-MfaAuditTool.ps1 -Mode EnforceUser -TenantId contoso-lab.onmicrosoft.com -UserPrincipalName adele@contoso-lab.onmicrosoft.com -ExclusionListPath .\exclusions.csv -TargetState Enabled
 ```
 
 `-TargetState Disabled` exists only to restore a user (see
-[Restore procedure](#restore-procedure)) and prints a warning.
+[Restore procedure](#restore-procedure)) and prints a warning. It needs the
+exclusion list too.
 
 ### 3. EnforceAll (every in-scope user who needs it)
 
@@ -222,6 +233,9 @@ What EnforceAll does, in order:
    checks every change.
 
 ### Exclusion list
+
+**Required** for `EnforceUser` (restores included) and `EnforceAll`; optional
+for `Report`. Without it, an enforce run stops before sign-in (exit code 1).
 
 A CSV with exactly these columns (see `samples\exclusions.sample.csv`):
 
@@ -299,7 +313,31 @@ a method is usable, it counts the method and flags the user, with a warning in
 | `Unknown authentication method type – check method usability manually` | A method type the tool does not map (today: external authentication methods, QR code + PIN, resource account key, and any type Microsoft adds later), or a phone with an unknown `phoneType`. |
 | `Method setting missing from the authentication methods policy – check method usability manually` | The policy has no setting for a mapped method. |
 | `Alternate mobile phone counted through SMS only – check method usability manually` | An alternate mobile phone counts only because SMS allows it. |
-| `Authentication methods policy migration incomplete – check method usability manually` | `policyMigrationState` is not `migrationComplete`, and the user's verdict depends on a method the policy disables (no usable method, at least one disabled one). Until the migration is complete "legacy policies are respected", so the legacy MFA and SSPR policies may still allow that method. |
+| `Authentication methods policy migration incomplete – check method usability manually` | Graph reports `policyMigrationState` as `preMigration` or `migrationInProgress`, and the user's verdict depends on a method the policy disables (no usable method, at least one disabled one). Until the migration is complete "legacy policies are respected", so the legacy MFA and SSPR policies may still allow that method. Never set when the state is unknown (see below). |
+
+#### Migration state
+
+`policyMigrationState` is a documented property of the v1.0
+[authenticationMethodsPolicy](https://learn.microsoft.com/graph/api/resources/authenticationmethodspolicy?view=graph-rest-1.0)
+resource, but in the lab Graph did not return it in the full
+`GET /policies/authenticationMethodsPolicy` reply. Version 1.1.1 therefore also
+asks for it by name, with v1.0 (beta is not needed):
+`GET /policies/authenticationMethodsPolicy?$select=policyMigrationState`. The
+value of that read is used; if it has none, the value of the full reply; if
+neither has one, the state is **unknown**.
+
+| Graph returns | RunLog.txt (INFO) | WARNING and ReviewFlag | Summary.txt |
+|---|---|---|---|
+| `preMigration`, `migrationInProgress` | `Authentication methods policy migration state: preMigration` (or `migrationInProgress`) | Yes, as before | the value, plus the WARNING |
+| `migrationComplete` | `Authentication methods policy migration state: migrationComplete` | No | the value |
+| no value (property missing or `null`) | `Authentication methods policy migration state: unknown` | No | `unknown` |
+| any other value, such as `unknownFutureValue` ("Evolvable enumeration sentinel value. Do not use.") | `Authentication methods policy migration state: unknown (Graph returned 'unknownFutureValue')` | No | the same text |
+
+`RunLog.txt` also records (as DETAIL) which read the value came from. The
+get page says the call "doesn't support any optional query parameters", yet its
+example reply suggests `$select`; if Graph refuses the explicit read with HTTP
+400, the tool logs that (DETAIL) and goes on with the full reply. Any other
+error on either read stops the run, as for every read.
 
 The tool only changes what "registered" means. The verdict rules, the guard,
 the exclusion and admin-role rules and the EnforceAll target selection are as
@@ -355,7 +393,10 @@ The verdict logic is a pure function (`Get-MfaVerdict`), tested on its own.
   when Security Defaults is on, or when a Conditional Access MFA policy targets
   the user (Full or Partial). A restore to Disabled is allowed in those cases,
   with a warning.
-- **Exclusions** are never changed, in any mode.
+- **Exclusions** are never changed, in any mode. Both enforce modes require
+  `-ExclusionListPath` (EnforceUser since 1.1.1, restores included); without
+  it the run stops before sign-in with exit code 1, so a break-glass account
+  cannot be changed because the list was left out.
 - **Admin-role targets** are only changed by a Global Administrator.
 - **-WhatIf** works in every mode; logs and reports are still written.
 - **Snapshot before every change**, and every outcome goes to `ChangeLog.csv`.
@@ -401,11 +442,13 @@ EnforcedBy, Verdict, ReviewFlag`
 | `IsRegistered` | `True` when `UsableMfaMethods` is not empty. |
 
 **Summary.txt** ends with an **AUTHENTICATION METHODS POLICY** block: the
-policy's migration state, the number of users whose only registered MFA
-methods are disabled by policy (all users and in scope), and the number of
-users with a method-usability ReviewFlag. It adds a warning when the migration
-is not complete, and, from 2027-02-01, when users can use only a phone for MFA
-(see [Known limitations](#known-limitations)).
+policy's migration state (`unknown` when Graph returns none; see
+[Migration state](#migration-state)), the number of users whose only registered
+MFA methods are disabled by policy (all users and in scope), and the number of
+users with a method-usability ReviewFlag. It adds a warning when Graph reports
+the migration as not complete (`preMigration`, `migrationInProgress`), and, from
+2027-02-01, when users can use only a phone for MFA (see
+[Known limitations](#known-limitations)).
 
 **Snapshot-&lt;RunId&gt;.csv** columns:
 `Timestamp, RunId, TenantId, UserPrincipalName, UserId, PerUserMfaState, Verdict`
@@ -421,24 +464,28 @@ Every enforce run saves `Snapshot-<RunId>.csv` **before** it changes anything.
 To put a user back (TC-16):
 
 1. Open the snapshot in the run folder and find the user's row.
-2. Run EnforceUser with `-TargetState` set to the `PerUserMfaState` in that row:
+2. Run EnforceUser with `-TargetState` set to the `PerUserMfaState` in that row,
+   and with your exclusion list (`-ExclusionListPath` is required for every
+   EnforceUser run, restores included). Try `-WhatIf` first:
 
    ```powershell
    # The snapshot says PerUserMfaState = disabled
-   .\Invoke-MfaAuditTool.ps1 -Mode EnforceUser -TenantId contoso-lab.onmicrosoft.com -UserPrincipalName adele@contoso-lab.onmicrosoft.com -TargetState Disabled
+   .\Invoke-MfaAuditTool.ps1 -Mode EnforceUser -TenantId contoso-lab.onmicrosoft.com -UserPrincipalName adele@contoso-lab.onmicrosoft.com -TargetState Disabled -ExclusionListPath .\exclusions.csv -WhatIf
+   .\Invoke-MfaAuditTool.ps1 -Mode EnforceUser -TenantId contoso-lab.onmicrosoft.com -UserPrincipalName adele@contoso-lab.onmicrosoft.com -TargetState Disabled -ExclusionListPath .\exclusions.csv
    ```
 
 3. Check the result in the run's `RunLog.txt` and in `ChangeLog.csv`.
 
 To restore everyone from an EnforceAll run, repeat step 2 for each row of that
-run's snapshot. Exclusions and the admin-role rule still apply to restores.
+run's snapshot. Exclusions and the admin-role rule still apply to restores: a
+user on the exclusion list is refused, also for `-TargetState Disabled`.
 
 ## Exit codes
 
 | Code | Meaning |
 |---|---|
 | `0` | Success, no change needed, `-WhatIf` run, or nothing to do. |
-| `1` | Stopped by a check before any change: parameters, sign-in, missing consent, wrong tenant, roles, exclusion, guard, unknown user, typed confirmation. |
+| `1` | Stopped by a check before any change: parameters (including a missing `-ExclusionListPath` for EnforceUser or EnforceAll, checked before sign-in), sign-in, missing consent, wrong tenant, roles, exclusion, guard, unknown user, typed confirmation. |
 | `2` | At least one change failed or could not be verified (partial enforcement). |
 
 ## Lab setup
@@ -651,10 +698,12 @@ Tool 1.1.0 counts a phone only when the policy lets the user use it. In a lab
 built with harness 1.0.0, SMS is still off, so until you run
 `Reset-MfaLab.ps1` the Report shows `lab.protected` and `lab.ca.full` as
 **Enforced, not registered** and `lab.registered` as **Unprotected**, each with
-`UnusableMfaMethods` = `Phone (mobile)`. If the tenant's
-`policyMigrationState` is not `migrationComplete` (shown in `Summary.txt`),
-those three also carry the ReviewFlag
+`UnusableMfaMethods` = `Phone (mobile)`. If Graph reports the tenant's
+`policyMigrationState` as `preMigration` or `migrationInProgress` (shown in
+`Summary.txt`), those three also carry the ReviewFlag
 `Authentication methods policy migration incomplete – check method usability manually`.
+When Graph returns no migration state, `Summary.txt` shows `unknown` and no
+user gets that flag (tool 1.1.1; see [Migration state](#migration-state)).
 After `Reset-MfaLab.ps1 -WhatIf` (it lists the SMS change) and
 `Reset-MfaLab.ps1`, the Report matches the table.
 
@@ -932,8 +981,18 @@ methods policy's enable, include and exclude settings only:
   The tool applies the policy the same way with or without Security Defaults.
 - **Legacy policies.** Until `policyMigrationState` is `migrationComplete`, the
   legacy MFA and SSPR policies may allow a method this policy disables. The
-  tool does not read the legacy policies; it flags the users whose verdict
-  depends on such a method and says so in `Summary.txt`.
+  tool does not read the legacy policies; when Graph reports `preMigration` or
+  `migrationInProgress` it flags the users whose verdict depends on such a
+  method and says so in `Summary.txt`.
+- **Unknown migration state.** When Graph returns no `policyMigrationState`
+  (or a value the tool does not know), the tool cannot tell whether the legacy
+  policies still apply. It logs the state as `unknown` and neither warns nor
+  flags; method usability then follows the authentication methods policy alone.
+  Check the state in the Entra admin center ("open the Authentication methods
+  policy and click Manage migration",
+  [Manage authentication methods](https://learn.microsoft.com/entra/identity/authentication/concept-authentication-methods-manage)).
+  Why Graph leaves the property out, and whether it honors `$select` on this
+  call, could not be checked outside a tenant.
 - **SMS and voice retirement.** Microsoft-provided SMS and voice authentication
   is retired on **2027-02-01** (2027-07-01 for Global Administrators and
   external users); after that, users whose only MFA method is SMS or voice must
@@ -942,3 +1001,36 @@ methods policy's enable, include and exclude settings only:
   The tool still counts a phone the policy allows. From 2027-02-01,
   `Summary.txt` warns with the number of users whose usable MFA methods are
   phones only.
+
+## Changelog
+
+### 1.1.1 · 2026-12-22
+
+- **Authentication methods policy migration state (FF-2).** The tool asks for
+  `policyMigrationState` by name (v1.0,
+  `GET /policies/authenticationMethodsPolicy?$select=policyMigrationState`) as
+  well as reading the full policy. A value Graph returns is logged; for
+  `preMigration` and `migrationInProgress` the WARNING and the migration
+  ReviewFlag work as before. When the value is missing or null, the run logs
+  INFO `Authentication methods policy migration state: unknown`, with no
+  WARNING and no ReviewFlag (1.1.0 logged "migration state (not given)",
+  warned, and flagged users). See [Migration state](#migration-state).
+- **Exclusion list required for EnforceUser (FF-3).** `-ExclusionListPath` is
+  now mandatory for `-Mode EnforceUser` too, restores (`-TargetState Disabled`
+  or `Enabled`) included. It is checked with the other parameters, before
+  sign-in: without it the run stops with exit code 1 and reads or changes
+  nothing. `Report` may still run without a list.
+- Verdict rules, the Conditional Access / Security Defaults guard, the
+  admin-role rule and EnforceAll target selection are unchanged. No new Graph
+  scope.
+
+### 1.1.0 · 2026-12-16
+
+- `IsRegistered` counts only MFA methods the authentication methods policy lets
+  the user use; new `UsableMfaMethods` and `UnusableMfaMethods` columns, method
+  usability ReviewFlags, and an AUTHENTICATION METHODS POLICY block in
+  `Summary.txt`.
+
+### 1.0.0 · 2026-12-14
+
+- First release: the `Report`, `EnforceUser` and `EnforceAll` modes.

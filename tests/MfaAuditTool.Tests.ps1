@@ -1,8 +1,8 @@
 ﻿<#
 .SYNOPSIS
     MFA Audit Tool
-    Version 1.1.0
-    2026-12-16
+    Version 1.1.1
+    2026-12-22
     Author: Elias Karam
     Academic project — lab use only.
 
@@ -29,8 +29,10 @@
         TC-15      Throttling (429) retry      Graph wrapper
         TC-16      Restore with -TargetState   Mode 2
     Other blocks cover method classification, method usability under the
-    authentication methods policy (version 1.1.0), exclusion CSV checks, scope
-    rules, the wrong-tenant check and the ChangeLog.csv format.
+    authentication methods policy (version 1.1.0), its migration state and the
+    exclusion list required for EnforceUser (version 1.1.1, marked FF-2 and
+    FF-3), exclusion CSV checks, scope rules, the wrong-tenant check and the
+    ChangeLog.csv format.
 
     Run from the tool folder:
         Invoke-Pester -Path .\tests -Output Detailed
@@ -68,10 +70,12 @@ BeforeAll {
     # the tool reads is enabled for all users and the migration is complete, so
     # methods count as they did in 1.0.0. -Setting changes single settings:
     #   @{ Sms = @{ state = 'disabled' }; Voice = @{ state = 'enabled'; includeTargets = @(Get-FakeTarget 'g1') } }
-    # -Remove leaves settings out of the reply.
+    # -Remove leaves settings out of the reply. -MigrationState $null gives
+    # "policyMigrationState": null; -OmitMigrationState leaves the property out.
     function Build-FakeMethodsPolicy {
         param(
-            [string]$MigrationState = 'migrationComplete',
+            [AllowNull()][object]$MigrationState = 'migrationComplete',
+            [switch]$OmitMigrationState,
             [hashtable]$Setting = @{},
             [string[]]$Remove = @()
         )
@@ -98,11 +102,13 @@ BeforeAll {
             }
             $configuration
         }
-        return @{
+        $policy = @{
             id                                 = 'authenticationMethodsPolicy'
             policyMigrationState               = $MigrationState
             authenticationMethodConfigurations = @($configurations)
         }
+        if ($OmitMigrationState) { $policy.Remove('policyMigrationState') }
+        return $policy
     }
 
     # A registered method, as Get-MfaUserMethod returns it.
@@ -138,6 +144,10 @@ BeforeAll {
             RoleAssignments    = @{}            # user id -> role template ids
             MethodsPolicy      = Build-FakeMethodsPolicy
             MethodsPolicyError = $null          # HTTP status to fail the policy read with
+            # The explicit read GET ...?$select=policyMigrationState (FF-2). By
+            # default it answers like the full reply (value, null or no property).
+            MigrationStateReply = $null         # a hashtable to answer with instead
+            MigrationStateError = $null         # HTTP status to fail that read with
         }
         return $tenant
     }
@@ -268,6 +278,19 @@ BeforeAll {
                     throw $ex
                 }
                 return $t.MethodsPolicy
+            }
+            '^v1\.0/policies/authenticationMethodsPolicy\?\$select=policyMigrationState$' {
+                if ($t.MigrationStateError) {
+                    $ex = [System.Exception]::new("Graph GET $Uri failed. HTTP $($t.MigrationStateError) (BadRequest): Invalid query.")
+                    $ex.Data['StatusCode'] = $t.MigrationStateError
+                    throw $ex
+                }
+                if ($null -ne $t.MigrationStateReply) { return $t.MigrationStateReply }
+                $reply = @{ '@odata.context' = 'https://graph.microsoft.com/v1.0/$metadata#policies/authenticationMethodsPolicy(policyMigrationState)' }
+                if ($t.MethodsPolicy -is [System.Collections.IDictionary] -and $t.MethodsPolicy.Contains('policyMigrationState')) {
+                    $reply['policyMigrationState'] = $t.MethodsPolicy['policyMigrationState']
+                }
+                return $reply
             }
             default { throw "Fake Graph has no answer for $Method $Uri" }
         }
@@ -532,6 +555,61 @@ Describe 'MfaAuditTool' {
             Should -Invoke Connect-MgGraph -ModuleName MfaAuditTool -Times 0 -Exactly
         }
 
+        It 'FF-3: EnforceUser without -ExclusionListPath stops with exit code 1 before sign-in (<Case>)' -ForEach @(
+            @{ Case = 'default target state'; Extra = @{} }
+            @{ Case = '-TargetState Enforced'; Extra = @{ TargetState = 'Enforced' } }
+            @{ Case = '-TargetState Enabled (a restore)'; Extra = @{ TargetState = 'Enabled' } }
+            @{ Case = '-WhatIf'; Extra = @{ WhatIf = $true } }
+        ) {
+            $parameters = @{ Mode = 'EnforceUser'; UserPrincipalName = "adele@$($script:Domain)" }
+            foreach ($key in $Extra.Keys) { $parameters[$key] = $Extra[$key] }
+
+            Invoke-ToolRun $parameters | Should -Be 1
+
+            Should -Invoke Connect-MgGraph -ModuleName MfaAuditTool -Times 0 -Exactly
+            Should -Invoke Invoke-MfaGraphRequest -ModuleName MfaAuditTool -Times 0 -Exactly
+            $log = Get-LastRunLog
+            $log | Should -Match '\[ERROR\] -ExclusionListPath is required with -Mode EnforceUser, also for a restore'
+            $log | Should -Match 'Stopped before sign-in\. Nothing was read or changed\.'
+            $script:Fake.PerUserState['u1'] | Should -Be 'disabled'
+            Get-LastRunFile -Name 'ChangeLog.csv' | Should -BeNullOrEmpty
+        }
+
+        It 'FF-3: a restore with -TargetState Disabled also requires the exclusion list: exit 1 before sign-in' {
+            $script:Fake.PerUserState['u1'] = 'enforced'
+
+            Invoke-ToolRun @{ Mode = 'EnforceUser'; UserPrincipalName = "adele@$($script:Domain)"; TargetState = 'Disabled' } | Should -Be 1
+
+            Should -Invoke Connect-MgGraph -ModuleName MfaAuditTool -Times 0 -Exactly
+            Should -Invoke Invoke-MfaGraphRequest -ModuleName MfaAuditTool -Times 0 -Exactly
+            Get-LastRunLog | Should -Match '-ExclusionListPath is required with -Mode EnforceUser, also for a restore \(-TargetState Disabled or Enabled\)'
+            $script:Fake.PerUserState['u1'] | Should -Be 'enforced'
+            Get-LastRunFile -Name 'Snapshot-*.csv' | Should -BeNullOrEmpty
+        }
+
+        It 'FF-3: Report still runs without -ExclusionListPath' {
+            Invoke-ToolRun @{ Mode = 'Report' } | Should -Be 0
+            Should -Invoke Connect-MgGraph -ModuleName MfaAuditTool -Times 1 -Exactly
+            Get-LastRunLog | Should -Not -Match 'ExclusionListPath is required'
+        }
+
+        It 'FF-3: Test-MfaRunParameter requires the list for <Mode> (<Case>)' -ForEach @(
+            @{ Mode = 'Report'; Case = 'no list'; Upn = ''; List = $false; Expected = '' }
+            @{ Mode = 'Report'; Case = 'with list'; Upn = ''; List = $true; Expected = '' }
+            @{ Mode = 'EnforceUser'; Case = 'no list'; Upn = 'adele@contoso-lab.onmicrosoft.com'; List = $false; Expected = '-ExclusionListPath is required with -Mode EnforceUser, also for a restore (-TargetState Disabled or Enabled). Use an exclusion list with your break-glass and service accounts (see samples\exclusions.sample.csv).' }
+            @{ Mode = 'EnforceUser'; Case = 'with list'; Upn = 'adele@contoso-lab.onmicrosoft.com'; List = $true; Expected = '' }
+            @{ Mode = 'EnforceAll'; Case = 'no list'; Upn = ''; List = $false; Expected = '-ExclusionListPath is required with -Mode EnforceAll. Use an exclusion list with your break-glass and service accounts (see samples\exclusions.sample.csv).' }
+            @{ Mode = 'EnforceAll'; Case = 'with list'; Upn = ''; List = $true; Expected = '' }
+        ) {
+            $listPath = ''
+            if ($List) { $listPath = Add-ExclusionFile }
+            $problems = InModuleScope MfaAuditTool -Parameters @{ M = $Mode; U = $Upn; L = $listPath } {
+                param($M, $U, $L)
+                @(Test-MfaRunParameter -Mode $M -UserPrincipalName $U -TargetStateGiven $false -ExclusionListPath $L)
+            }
+            if ($Expected) { @($problems) | Should -Be @($Expected) } else { @($problems) | Should -BeNullOrEmpty }
+        }
+
         It 'stops when -TargetState is used outside EnforceUser' {
             Invoke-ToolRun @{ Mode = 'Report'; TargetState = 'Enforced' } | Should -Be 1
         }
@@ -545,7 +623,7 @@ Describe 'MfaAuditTool' {
         }
 
         It 'EnforceUser adds the write scope and passes -UseDeviceCode' {
-            $null = Invoke-ToolRun @{ Mode = 'EnforceUser'; UserPrincipalName = "adele@$($script:Domain)"; UseDeviceCode = $true; WhatIf = $true }
+            $null = Invoke-ToolRun @{ Mode = 'EnforceUser'; UserPrincipalName = "adele@$($script:Domain)"; ExclusionListPath = (Add-ExclusionFile); UseDeviceCode = $true; WhatIf = $true }
             Should -Invoke Connect-MgGraph -ModuleName MfaAuditTool -Times 1 -Exactly -ParameterFilter {
                 'Policy.ReadWrite.AuthenticationMethod' -in $Scopes -and $UseDeviceCode
             }
@@ -575,7 +653,7 @@ Describe 'MfaAuditTool' {
             Set-Content -LiteralPath $exclusions -Value 'UserPrincipalName,Reason'
             $parameters = @{ Mode = $Mode }
             if ($Mode -eq 'EnforceUser') { $parameters.UserPrincipalName = "adele@$($script:Domain)" }
-            if ($Mode -eq 'EnforceAll') { $parameters.ExclusionListPath = $exclusions }
+            if ($Mode -in 'EnforceUser', 'EnforceAll') { $parameters.ExclusionListPath = $exclusions }
 
             Invoke-ToolRun $parameters | Should -Be 1
 
@@ -925,6 +1003,58 @@ Describe 'MfaAuditTool' {
             $result.ReviewFlags | Should -BeNullOrEmpty
         }
 
+        It 'FF-2: migration state <Case> -> unknown: no migration flag, the verdict still follows the policy' -ForEach @(
+            @{ Case = 'missing'; Build = @{ OmitMigrationState = $true } }
+            @{ Case = 'null'; Build = @{ MigrationState = $null } }
+            @{ Case = 'empty'; Build = @{ MigrationState = '' } }
+            @{ Case = 'unknownFutureValue'; Build = @{ MigrationState = 'unknownFutureValue' } }
+        ) {
+            $policy = Build-FakeMethodsPolicy -Setting $script:PhoneOff @Build
+            $result = Invoke-MethodSummary -Method @($script:MobilePhone) -Policy $policy
+            $result.IsRegistered | Should -BeFalse
+            $result.UnusableMfaMethods | Should -Be 'Phone (mobile)'
+            $result.ReviewFlags | Should -BeNullOrEmpty
+        }
+
+        It 'FF-2: Get-MfaMigrationStatus "<State>" -> <Expected>' -ForEach @(
+            @{ State = 'preMigration'; Expected = 'Incomplete' }
+            @{ State = 'migrationInProgress'; Expected = 'Incomplete' }
+            @{ State = 'migrationComplete'; Expected = 'Complete' }
+            @{ State = 'premigration'; Expected = 'Incomplete' }
+            @{ State = ' migrationComplete '; Expected = 'Complete' }
+            @{ State = 'unknownFutureValue'; Expected = 'Unknown' }
+            @{ State = ''; Expected = 'Unknown' }
+            @{ State = $null; Expected = 'Unknown' }
+        ) {
+            InModuleScope MfaAuditTool -Parameters @{ S = $State } { param($S) Get-MfaMigrationStatus -State $S } | Should -Be $Expected
+        }
+
+        It 'FF-2: Format-MfaMigrationState "<State>" -> "<Expected>"' -ForEach @(
+            @{ State = 'preMigration'; Expected = 'preMigration' }
+            @{ State = 'migrationInProgress'; Expected = 'migrationInProgress' }
+            @{ State = 'migrationComplete'; Expected = 'migrationComplete' }
+            @{ State = ''; Expected = 'unknown' }
+            @{ State = $null; Expected = 'unknown' }
+            @{ State = 'unknownFutureValue'; Expected = "unknown (Graph returned 'unknownFutureValue')" }
+        ) {
+            InModuleScope MfaAuditTool -Parameters @{ S = $State } { param($S) Format-MfaMigrationState -State $S } | Should -Be $Expected
+        }
+
+        It 'FF-2: ConvertTo-MfaMethodsPolicy takes the state from <Case>' -ForEach @(
+            @{ Case = 'the explicit read when the full reply lacks it'; Full = @{ OmitMigrationState = $true }; Select = @{ policyMigrationState = 'preMigration' }; State = 'preMigration'; Source = 'select'; Status = 'Incomplete' }
+            @{ Case = 'the explicit read over the full reply'; Full = @{ MigrationState = 'migrationComplete' }; Select = @{ policyMigrationState = 'migrationInProgress' }; State = 'migrationInProgress'; Source = 'select'; Status = 'Incomplete' }
+            @{ Case = 'the full reply when the explicit read has null'; Full = @{ MigrationState = 'migrationComplete' }; Select = @{ policyMigrationState = $null }; State = 'migrationComplete'; Source = 'policy'; Status = 'Complete' }
+            @{ Case = 'the full reply when the explicit read was refused'; Full = @{ MigrationState = 'preMigration' }; Select = $null; State = 'preMigration'; Source = 'policy'; Status = 'Incomplete' }
+            @{ Case = 'neither (both missing)'; Full = @{ OmitMigrationState = $true }; Select = @{}; State = ''; Source = ''; Status = 'Unknown' }
+            @{ Case = 'neither (both null)'; Full = @{ MigrationState = $null }; Select = @{ policyMigrationState = $null }; State = ''; Source = ''; Status = 'Unknown' }
+        ) {
+            $full = Build-FakeMethodsPolicy @Full
+            $result = InModuleScope MfaAuditTool -Parameters @{ P = $full; S = $Select } { param($P, $S) ConvertTo-MfaMethodsPolicy -Policy $P -MigrationStateReply $S }
+            $result.MigrationState | Should -Be $State
+            $result.MigrationStateSource | Should -Be $Source
+            $result.MigrationStatus | Should -Be $Status
+        }
+
         It 'ConvertTo-MfaMethodsPolicy lists only groups of enabled settings the tool uses, never all_users' {
             $policy = Build-FakeMethodsPolicy -Setting @{
                 Sms   = @{ includeTargets = @(Get-FakeTarget 'g-sms'); excludeTargets = @(Get-FakeTarget 'g-no-sms') }
@@ -956,7 +1086,7 @@ Describe 'MfaAuditTool' {
                 }
             }
             function Get-SummaryText {
-                param([object[]]$Row, [string]$MigrationState = 'migrationComplete', [datetime]$Today = '2026-12-16')
+                param([object[]]$Row, [AllowNull()][object]$MigrationState = 'migrationComplete', [datetime]$Today = '2026-12-16')
                 $tenantPolicy = [pscustomobject]@{
                     SecurityDefaultsEnabled = $false; MfaPolicies = @(); ReportOnlyMfaPolicyNames = @()
                     MethodsPolicy = [pscustomobject]@{ MigrationState = $MigrationState }
@@ -986,12 +1116,37 @@ Describe 'MfaAuditTool' {
             $text | Should -Not -Match 'WARNING'
         }
 
-        It 'says so when the policy migration is not complete' {
+        It 'says so when the policy migration is not complete (<State>)' -ForEach @(
+            @{ State = 'preMigration' }
+            @{ State = 'migrationInProgress' }
+        ) {
             $rows = @(Get-SummaryRow -Unusable 'Phone (mobile)' -Flag 'Authentication methods policy migration incomplete – check method usability manually')
-            $text = Get-SummaryText -Row $rows -MigrationState 'preMigration'
-            $text | Should -Match 'Migration state\s+preMigration'
+            $text = Get-SummaryText -Row $rows -MigrationState $State
+            $text | Should -Match "Migration state\s+$State"
             $text | Should -Match 'WARNING: the migration to the authentication methods policy is not complete'
             $text | Should -Match '1 user\(s\) whose verdict depends on such a'
+        }
+
+        It 'FF-2: migration state <Case> -> "<Shown>", with no WARNING' -ForEach @(
+            @{ Case = 'null'; State = $null; Shown = 'unknown' }
+            @{ Case = 'empty (missing)'; State = ''; Shown = 'unknown' }
+            @{ Case = 'unknownFutureValue'; State = 'unknownFutureValue'; Shown = "unknown (Graph returned 'unknownFutureValue')" }
+        ) {
+            $text = Get-SummaryText -Row @(Get-SummaryRow -Unusable 'Phone (mobile)') -MigrationState $State
+            $text | Should -Match "Migration state\s+$([regex]::Escape($Shown))(\r?\n|$)"
+            $text | Should -Not -Match 'WARNING'
+            $text | Should -Not -Match 'not given'
+        }
+
+        It 'FF-2: a tenant policy without MethodsPolicy at all shows "unknown", with no WARNING' {
+            $tenantPolicy = [pscustomobject]@{ SecurityDefaultsEnabled = $false; MfaPolicies = @(); ReportOnlyMfaPolicyNames = @() }
+            $text = InModuleScope MfaAuditTool -Parameters @{ R = @(Get-SummaryRow -Unusable 'Phone (mobile)'); T = $tenantPolicy } {
+                param($R, $T)
+                $summary = Get-MfaSummary -Row $R -TenantPolicy $T -Today '2026-12-22'
+                (Format-MfaSummary -Summary $summary -Title 'MFA report' -TenantDomain 'contoso-lab.onmicrosoft.com' -RunId 'x') -join "`n"
+            }
+            $text | Should -Match 'Migration state\s+unknown'
+            $text | Should -Not -Match 'WARNING'
         }
 
         It 'warns about phone-only users from 2027-02-01, the SMS and voice retirement, and not before' {
@@ -1171,10 +1326,13 @@ Describe 'MfaAuditTool' {
             @($rows | Where-Object { $_.Verdict -in 'Registered, not enforced', 'Unprotected' }).Count | Should -Be 0
         }
 
-        It 'reads the authentication methods policy once per run' {
+        It 'reads the authentication methods policy once per run, and its migration state once by name (FF-2)' {
             $null = Invoke-ToolRun @{ Mode = 'Report' }
             Should -Invoke Invoke-MfaGraphRequest -ModuleName MfaAuditTool -Times 1 -Exactly -ParameterFilter { $Method -eq 'GET' -and $Uri -eq 'v1.0/policies/authenticationMethodsPolicy' }
-            Get-LastRunLog | Should -Match 'Authentication methods policy: migration state migrationComplete'
+            Should -Invoke Invoke-MfaGraphRequest -ModuleName MfaAuditTool -Times 1 -Exactly -ParameterFilter { $Method -eq 'GET' -and $Uri -eq 'v1.0/policies/authenticationMethodsPolicy?$select=policyMigrationState' }
+            $log = Get-LastRunLog
+            $log | Should -Match '\[INFO\] Authentication methods policy migration state: migrationComplete'
+            $log | Should -Match '\[DETAIL\] Migration state source: the explicit read'
         }
 
         It 'SMS and Voice disabled: a phone-only user under full CA is "Enforced, not registered"; Summary.txt counts the user' {
@@ -1201,17 +1359,99 @@ Describe 'MfaAuditTool' {
             Should -Invoke Invoke-MfaGraphRequest -ModuleName MfaAuditTool -Times 8 -Exactly -ParameterFilter { $Uri -like '*/checkMemberGroups' -and $Body.groupIds -contains 'g-sms' -and $Body.groupIds -contains 'g-pilot' }
         }
 
-        It 'migration not complete: the phone-only user is flagged and Summary.txt says so' {
-            $script:Fake.MethodsPolicy = Build-FakeMethodsPolicy -MigrationState 'preMigration' -Setting @{ Sms = @{ state = 'disabled' }; Voice = @{ state = 'disabled' } }
-            $null = Invoke-ToolRun @{ Mode = 'Report' }
+        It 'FF-2: migration state <State> (value present): logged, the phone-only user is flagged and Summary.txt warns' -ForEach @(
+            @{ State = 'preMigration' }
+            @{ State = 'migrationInProgress' }
+        ) {
+            $script:Fake.MethodsPolicy = Build-FakeMethodsPolicy -MigrationState $State -Setting @{ Sms = @{ state = 'disabled' }; Voice = @{ state = 'disabled' } }
+            Invoke-ToolRun @{ Mode = 'Report' } | Should -Be 0
             $rows = @(Import-Csv -LiteralPath (Get-LastRunFile -Name 'MfaReport.csv'))
             ($rows | Where-Object { $_.UserId -eq 'u2' }).ReviewFlag | Should -Be 'Authentication methods policy migration incomplete – check method usability manually'
             ($rows | Where-Object { $_.UserId -eq 'u3' }).ReviewFlag | Should -Be 'Partial CA coverage - manual review'
             ($rows | Where-Object { $_.UserId -eq 'u1' }).ReviewFlag | Should -Not -Match 'migration'   # Authenticator is usable
             $summary = Get-Content -LiteralPath (Get-LastRunFile -Name 'Summary.txt') -Raw
-            $summary | Should -Match 'Migration state\s+preMigration'
+            $summary | Should -Match "Migration state\s+$State"
             $summary | Should -Match 'WARNING: the migration to the authentication methods policy is not complete'
-            Should -Invoke Write-Warning -ModuleName MfaAuditTool -ParameterFilter { $Message -like '*migration is not complete (preMigration)*' }
+            $log = Get-LastRunLog
+            $log | Should -Match "\[INFO\] Authentication methods policy migration state: $State"
+            $log | Should -Match "\[WARNING\] The authentication methods policy migration is not complete \($State\)"
+            Should -Invoke Write-Warning -ModuleName MfaAuditTool -ParameterFilter { $Message -like "*migration is not complete ($State)*" }
+        }
+
+        It 'FF-2: migration state migrationComplete (value present): logged, no WARNING, no migration flag' {
+            $script:Fake.MethodsPolicy = Build-FakeMethodsPolicy -MigrationState 'migrationComplete' -Setting @{ Sms = @{ state = 'disabled' }; Voice = @{ state = 'disabled' } }
+            Invoke-ToolRun @{ Mode = 'Report' } | Should -Be 0
+            $bob = @(Import-Csv -LiteralPath (Get-LastRunFile -Name 'MfaReport.csv')) | Where-Object { $_.UserId -eq 'u2' }
+            $bob.ReviewFlag | Should -Be ''
+            $bob.IsRegistered | Should -Be 'False'
+            Get-LastRunLog | Should -Match '\[INFO\] Authentication methods policy migration state: migrationComplete'
+            Get-LastRunLog | Should -Not -Match '\[WARNING\][^\n]*migration'
+            Get-Content -LiteralPath (Get-LastRunFile -Name 'Summary.txt') -Raw | Should -Not -Match 'WARNING'
+            Should -Invoke Write-Warning -ModuleName MfaAuditTool -Times 0 -Exactly -ParameterFilter { $Message -like '*migration*' }
+        }
+
+        It 'FF-2: migration state <Case>: INFO "unknown", no WARNING, no migration flag, verdicts unchanged' -ForEach @(
+            @{ Case = 'missing from both reads'; Build = @{ OmitMigrationState = $true } }
+            @{ Case = 'null in both reads'; Build = @{ MigrationState = $null } }
+        ) {
+            $script:Fake.MethodsPolicy = Build-FakeMethodsPolicy -Setting @{ Sms = @{ state = 'disabled' }; Voice = @{ state = 'disabled' } } @Build
+            Invoke-ToolRun @{ Mode = 'Report' } | Should -Be 0
+
+            $rows = @(Import-Csv -LiteralPath (Get-LastRunFile -Name 'MfaReport.csv'))
+            $bob = $rows | Where-Object { $_.UserId -eq 'u2' }
+            $bob.ReviewFlag | Should -Be ''
+            $bob.IsRegistered | Should -Be 'False'
+            $bob.Verdict | Should -Be 'Enforced, not registered'   # as with the state migrationComplete
+            @($rows | Where-Object { $_.ReviewFlag -match 'migration' }).Count | Should -Be 0
+
+            $log = Get-LastRunLog
+            $log | Should -Match '\[INFO\] Authentication methods policy migration state: unknown(\r?\n|$)'
+            $log | Should -Match '\[DETAIL\] Migration state source: neither read'
+            $log | Should -Not -Match '\[WARNING\][^\n]*migration'
+            $log | Should -Not -Match 'not given'
+            Should -Invoke Write-Warning -ModuleName MfaAuditTool -Times 0 -Exactly -ParameterFilter { $Message -like '*migration*' }
+
+            $summary = Get-Content -LiteralPath (Get-LastRunFile -Name 'Summary.txt') -Raw
+            $summary | Should -Match 'Migration state\s+unknown'
+            $summary | Should -Not -Match 'WARNING'
+        }
+
+        It 'FF-2: migration state unknownFutureValue: INFO "unknown" with the value, no WARNING, no migration flag' {
+            $script:Fake.MethodsPolicy = Build-FakeMethodsPolicy -MigrationState 'unknownFutureValue' -Setting @{ Sms = @{ state = 'disabled' }; Voice = @{ state = 'disabled' } }
+            Invoke-ToolRun @{ Mode = 'Report' } | Should -Be 0
+            (@(Import-Csv -LiteralPath (Get-LastRunFile -Name 'MfaReport.csv')) | Where-Object { $_.UserId -eq 'u2' }).ReviewFlag | Should -Be ''
+            Get-LastRunLog | Should -Match "\[INFO\] Authentication methods policy migration state: unknown \(Graph returned 'unknownFutureValue'\)"
+            Should -Invoke Write-Warning -ModuleName MfaAuditTool -Times 0 -Exactly -ParameterFilter { $Message -like '*migration*' }
+        }
+
+        It 'FF-2: the explicit read supplies the state when the full reply lacks it' {
+            $script:Fake.MethodsPolicy = Build-FakeMethodsPolicy -OmitMigrationState -Setting @{ Sms = @{ state = 'disabled' }; Voice = @{ state = 'disabled' } }
+            $script:Fake.MigrationStateReply = @{ policyMigrationState = 'preMigration' }
+            Invoke-ToolRun @{ Mode = 'Report' } | Should -Be 0
+            (@(Import-Csv -LiteralPath (Get-LastRunFile -Name 'MfaReport.csv')) | Where-Object { $_.UserId -eq 'u2' }).ReviewFlag | Should -Be 'Authentication methods policy migration incomplete – check method usability manually'
+            Get-LastRunLog | Should -Match '\[INFO\] Authentication methods policy migration state: preMigration'
+            Get-LastRunLog | Should -Match '\[DETAIL\] Migration state source: the explicit read'
+        }
+
+        It 'FF-2: Graph refuses the explicit read (HTTP 400): the run goes on with the full reply (<Case>)' -ForEach @(
+            @{ Case = 'value present'; Build = @{ MigrationState = 'migrationInProgress' }; Shown = 'migrationInProgress' }
+            @{ Case = 'value missing'; Build = @{ OmitMigrationState = $true }; Shown = 'unknown' }
+        ) {
+            $script:Fake.MethodsPolicy = Build-FakeMethodsPolicy @Build
+            $script:Fake.MigrationStateError = 400
+            Invoke-ToolRun @{ Mode = 'Report' } | Should -Be 0
+            Get-LastRunFile -Name 'MfaReport.csv' | Should -Not -BeNullOrEmpty
+            $log = Get-LastRunLog
+            $log | Should -Match '\[DETAIL\] Graph refused the explicit read of the migration state; using the full policy reply\. .*HTTP 400'
+            $log | Should -Match "\[INFO\] Authentication methods policy migration state: $Shown(\r?\n|$)"
+        }
+
+        It 'FF-2: any other error on the explicit read stops the run, like every read: exit 1, no report' {
+            $script:Fake.MigrationStateError = 403
+            Invoke-ToolRun @{ Mode = 'Report' } | Should -Be 1
+            Get-LastRunFile -Name 'MfaReport.csv' | Should -BeNullOrEmpty
+            Get-LastRunLog | Should -Match 'Run stopped: Graph GET v1\.0/policies/authenticationMethodsPolicy\?\$select=policyMigrationState failed\. HTTP 403'
+            Should -Invoke Disconnect-MgGraph -ModuleName MfaAuditTool -Times 1 -Exactly
         }
 
         It 'a review flag from CA and one from the methods policy are joined with "; "' {
@@ -1309,13 +1549,14 @@ Describe 'MfaAuditTool' {
             $log[0].Operator | Should -Be "admin@$($script:Domain)"
             Get-LastRunLog | Should -Match 'Done and verified'
             Should -Invoke Invoke-MfaGraphRequest -ModuleName MfaAuditTool -Times 1 -Exactly -ParameterFilter { $Method -eq 'GET' -and $Uri -eq 'v1.0/policies/authenticationMethodsPolicy' }
+            Should -Invoke Invoke-MfaGraphRequest -ModuleName MfaAuditTool -Times 1 -Exactly -ParameterFilter { $Method -eq 'GET' -and $Uri -eq 'v1.0/policies/authenticationMethodsPolicy?$select=policyMigrationState' }
         }
 
         It 'TC-07: ChangeLog.csv has the agreed columns and an ISO 8601 UTC timestamp, and appends across runs' {
-            $null = Invoke-ToolRun @{ Mode = 'EnforceUser'; UserPrincipalName = $script:Adele }
+            $null = Invoke-ToolRun @{ Mode = 'EnforceUser'; UserPrincipalName = $script:Adele; ExclusionListPath = $script:Exclusions }
             $changeLog = Get-LastRunFile -Name 'ChangeLog.csv'
             # A second run writing to the same tenant folder appends one more row.
-            $null = Invoke-MfaAuditToolRun -Mode EnforceUser -TenantId $script:Domain -UserPrincipalName "bob@$($script:Domain)" -OutputPath $script:OutputPath
+            $null = Invoke-MfaAuditToolRun -Mode EnforceUser -TenantId $script:Domain -UserPrincipalName "bob@$($script:Domain)" -ExclusionListPath $script:Exclusions -OutputPath $script:OutputPath
 
             (Get-Content -LiteralPath $changeLog -TotalCount 1) | Should -Be '"TimestampUtc","RunId","Operator","TenantId","TenantDomain","Mode","UserPrincipalName","UserId","OldState","NewState","Result","Message"'
             $rows = @(Import-Csv -LiteralPath $changeLog)
@@ -1331,7 +1572,7 @@ Describe 'MfaAuditTool' {
         ) {
             $script:Fake.CaPolicies = @(Build-FakeCaPolicy -Name 'CA MFA' -IncludeUsers @('u1') -ExtraConditions $Extra)
 
-            Invoke-ToolRun @{ Mode = 'EnforceUser'; UserPrincipalName = $script:Adele } | Should -Be 1
+            Invoke-ToolRun @{ Mode = 'EnforceUser'; UserPrincipalName = $script:Adele; ExclusionListPath = $script:Exclusions } | Should -Be 1
 
             Should -Invoke Invoke-MfaGraphRequest -ModuleName MfaAuditTool -Times 0 -Exactly -ParameterFilter { $Method -eq 'PATCH' }
             Should -Invoke Write-Warning -ModuleName MfaAuditTool -ParameterFilter { $Message -like '*must not be stacked on Conditional Access*' }
@@ -1343,7 +1584,7 @@ Describe 'MfaAuditTool' {
 
         It 'TC-05: with Security Defaults on, nothing is enforced and a warning is shown' {
             $script:Fake.SecurityDefaults = $true
-            Invoke-ToolRun @{ Mode = 'EnforceUser'; UserPrincipalName = $script:Adele } | Should -Be 1
+            Invoke-ToolRun @{ Mode = 'EnforceUser'; UserPrincipalName = $script:Adele; ExclusionListPath = $script:Exclusions } | Should -Be 1
             Should -Invoke Invoke-MfaGraphRequest -ModuleName MfaAuditTool -Times 0 -Exactly -ParameterFilter { $Method -eq 'PATCH' }
             Should -Invoke Write-Warning -ModuleName MfaAuditTool -ParameterFilter { $Message -like '*must not be combined with Security Defaults*' }
         }
@@ -1355,8 +1596,17 @@ Describe 'MfaAuditTool' {
             $script:Fake.PerUserState['u3'] | Should -Be 'disabled'
         }
 
+        It 'FF-3 / TC-09: with the list, an excluded user is refused for a restore too (-TargetState Disabled), no PATCH' {
+            $script:Fake.PerUserState['u3'] = 'enforced'
+            Invoke-ToolRun @{ Mode = 'EnforceUser'; UserPrincipalName = "breakglass01@$($script:Domain)"; TargetState = 'Disabled'; ExclusionListPath = $script:Exclusions } | Should -Be 1
+            Should -Invoke Invoke-MfaGraphRequest -ModuleName MfaAuditTool -Times 0 -Exactly -ParameterFilter { $Method -eq 'PATCH' }
+            Get-LastRunLog | Should -Match 'Refused: breakglass01@.* is on the exclusion list \(Emergency access\)'
+            (Import-Csv -LiteralPath (Get-LastRunFile -Name 'ChangeLog.csv')).Result | Should -Be 'Skipped'
+            $script:Fake.PerUserState['u3'] | Should -Be 'enforced'
+        }
+
         It 'TC-14: an unknown UPN gives a clear error and no PATCH' {
-            Invoke-ToolRun @{ Mode = 'EnforceUser'; UserPrincipalName = "nobody@$($script:Domain)" } | Should -Be 1
+            Invoke-ToolRun @{ Mode = 'EnforceUser'; UserPrincipalName = "nobody@$($script:Domain)"; ExclusionListPath = $script:Exclusions } | Should -Be 1
             Should -Invoke Invoke-MfaGraphRequest -ModuleName MfaAuditTool -Times 0 -Exactly -ParameterFilter { $Method -eq 'PATCH' }
             Get-LastRunLog | Should -Match "User nobody@$([regex]::Escape($script:Domain)) was not found"
         }
@@ -1364,7 +1614,7 @@ Describe 'MfaAuditTool' {
         It 'TC-16: restore with -TargetState Disabled sends perUserMfaState "disabled", with a warning' {
             $script:Fake.PerUserState['u1'] = 'enforced'
 
-            Invoke-ToolRun @{ Mode = 'EnforceUser'; UserPrincipalName = $script:Adele; TargetState = 'Disabled' } | Should -Be 0
+            Invoke-ToolRun @{ Mode = 'EnforceUser'; UserPrincipalName = $script:Adele; TargetState = 'Disabled'; ExclusionListPath = $script:Exclusions } | Should -Be 0
 
             Should -Invoke Invoke-MfaGraphRequest -ModuleName MfaAuditTool -Times 1 -Exactly -ParameterFilter {
                 $Method -eq 'PATCH' -and $Uri -eq 'beta/users/u1/authentication/requirements' -and $Body.perUserMfaState -eq 'disabled'
@@ -1377,35 +1627,35 @@ Describe 'MfaAuditTool' {
         It 'TC-16: a restore to Disabled is allowed even when Conditional Access covers the user' {
             $script:Fake.PerUserState['u1'] = 'enabled'
             $script:Fake.CaPolicies = @(Build-FakeCaPolicy)
-            Invoke-ToolRun @{ Mode = 'EnforceUser'; UserPrincipalName = $script:Adele; TargetState = 'Disabled' } | Should -Be 0
+            Invoke-ToolRun @{ Mode = 'EnforceUser'; UserPrincipalName = $script:Adele; TargetState = 'Disabled'; ExclusionListPath = $script:Exclusions } | Should -Be 0
             $script:Fake.PerUserState['u1'] | Should -Be 'disabled'
         }
 
         It 'skips a user who holds an admin role unless the operator is a Global Administrator' {
             $script:Fake.OperatorRoles = @($script:RoleId.AuthenticationPolicyAdministrator, $script:RoleId.GlobalReader)
-            Invoke-ToolRun @{ Mode = 'EnforceUser'; UserPrincipalName = "helpdesk-admin@$($script:Domain)" } | Should -Be 1
+            Invoke-ToolRun @{ Mode = 'EnforceUser'; UserPrincipalName = "helpdesk-admin@$($script:Domain)"; ExclusionListPath = $script:Exclusions } | Should -Be 1
             Should -Invoke Invoke-MfaGraphRequest -ModuleName MfaAuditTool -Times 0 -Exactly -ParameterFilter { $Method -eq 'PATCH' }
 
             $script:Fake.OperatorRoles = @($script:RoleId.GlobalAdministrator)
-            Invoke-ToolRun @{ Mode = 'EnforceUser'; UserPrincipalName = "helpdesk-admin@$($script:Domain)" } | Should -Be 0
+            Invoke-ToolRun @{ Mode = 'EnforceUser'; UserPrincipalName = "helpdesk-admin@$($script:Domain)"; ExclusionListPath = $script:Exclusions } | Should -Be 0
             $script:Fake.PerUserState['u4'] | Should -Be 'enforced'
         }
 
         It 'Authentication Policy Administrator + Global Reader can change a non-admin user' {
             $script:Fake.OperatorRoles = @($script:RoleId.AuthenticationPolicyAdministrator, $script:RoleId.GlobalReader)
-            Invoke-ToolRun @{ Mode = 'EnforceUser'; UserPrincipalName = $script:Adele; TargetState = 'Enabled' } | Should -Be 0
+            Invoke-ToolRun @{ Mode = 'EnforceUser'; UserPrincipalName = $script:Adele; TargetState = 'Enabled'; ExclusionListPath = $script:Exclusions } | Should -Be 0
             $script:Fake.PerUserState['u1'] | Should -Be 'enabled'
         }
 
         It 'reports "No change needed" when the user is already at the target state' {
             $script:Fake.PerUserState['u1'] = 'enforced'
-            Invoke-ToolRun @{ Mode = 'EnforceUser'; UserPrincipalName = $script:Adele } | Should -Be 0
+            Invoke-ToolRun @{ Mode = 'EnforceUser'; UserPrincipalName = $script:Adele; ExclusionListPath = $script:Exclusions } | Should -Be 0
             Should -Invoke Invoke-MfaGraphRequest -ModuleName MfaAuditTool -Times 0 -Exactly -ParameterFilter { $Method -eq 'PATCH' }
             (Import-Csv -LiteralPath (Get-LastRunFile -Name 'ChangeLog.csv')).Message | Should -Be 'No change needed'
         }
 
         It '-WhatIf shows the change, logs it as WhatIf, and changes nothing' {
-            Invoke-ToolRun @{ Mode = 'EnforceUser'; UserPrincipalName = $script:Adele; WhatIf = $true } | Should -Be 0
+            Invoke-ToolRun @{ Mode = 'EnforceUser'; UserPrincipalName = $script:Adele; WhatIf = $true; ExclusionListPath = $script:Exclusions } | Should -Be 0
             Should -Invoke Invoke-MfaGraphRequest -ModuleName MfaAuditTool -Times 0 -Exactly -ParameterFilter { $Method -eq 'PATCH' }
             (Import-Csv -LiteralPath (Get-LastRunFile -Name 'ChangeLog.csv')).Result | Should -Be 'WhatIf'
             Get-LastRunFile -Name 'Snapshot-*.csv' | Should -BeNullOrEmpty
@@ -1414,7 +1664,7 @@ Describe 'MfaAuditTool' {
 
         It 'returns exit code 2 and logs Failed when the change is rejected' {
             Mock Invoke-MfaGraphRequest -ModuleName MfaAuditTool -ParameterFilter { $Method -eq 'PATCH' } -MockWith { throw 'Graph PATCH failed. HTTP 403 (Authorization_RequestDenied): Insufficient privileges.' }
-            Invoke-ToolRun @{ Mode = 'EnforceUser'; UserPrincipalName = $script:Adele } | Should -Be 2
+            Invoke-ToolRun @{ Mode = 'EnforceUser'; UserPrincipalName = $script:Adele; ExclusionListPath = $script:Exclusions } | Should -Be 2
             $log = Import-Csv -LiteralPath (Get-LastRunFile -Name 'ChangeLog.csv')
             $log.Result | Should -Be 'Failed'
             $log.Message | Should -BeLike '*Insufficient privileges*'
@@ -1422,7 +1672,7 @@ Describe 'MfaAuditTool' {
 
         It 'returns exit code 2 when the state does not read back as changed' {
             Mock Invoke-MfaGraphRequest -ModuleName MfaAuditTool -ParameterFilter { $Method -eq 'PATCH' } -MockWith { }
-            Invoke-ToolRun @{ Mode = 'EnforceUser'; UserPrincipalName = $script:Adele } | Should -Be 2
+            Invoke-ToolRun @{ Mode = 'EnforceUser'; UserPrincipalName = $script:Adele; ExclusionListPath = $script:Exclusions } | Should -Be 2
             Should -Invoke Start-Sleep -ModuleName MfaAuditTool -Times 2 -Exactly -ParameterFilter { $Seconds -eq 5 }
             (Import-Csv -LiteralPath (Get-LastRunFile -Name 'ChangeLog.csv')).Message | Should -BeLike "*reads 'disabled' instead of 'enforced'*"
         }
@@ -1604,6 +1854,7 @@ Describe 'MfaAuditTool' {
             Invoke-ToolRun $script:EnforceAll | Should -Be 0
             # The authentication methods policy is read in the before and in the after read.
             Should -Invoke Invoke-MfaGraphRequest -ModuleName MfaAuditTool -Times 2 -Exactly -ParameterFilter { $Method -eq 'GET' -and $Uri -eq 'v1.0/policies/authenticationMethodsPolicy' }
+            Should -Invoke Invoke-MfaGraphRequest -ModuleName MfaAuditTool -Times 2 -Exactly -ParameterFilter { $Method -eq 'GET' -and $Uri -eq 'v1.0/policies/authenticationMethodsPolicy?$select=policyMigrationState' }
 
             # Exactly the three targets were changed, each to 'enforced'.
             Should -Invoke Invoke-MfaGraphRequest -ModuleName MfaAuditTool -Times 3 -Exactly -ParameterFilter { $Method -eq 'PATCH' }
@@ -1747,6 +1998,24 @@ Describe 'MfaAuditTool' {
             $script:Entry.Parameters.Keys | Should -Contain 'WhatIf'
         }
 
+        It 'FF-3: the entry script exits 1 for an EnforceUser restore without -ExclusionListPath, before sign-in' {
+            # A separate PowerShell process, so the script's own Import-Module
+            # -Force and exit cannot touch this session. Connect-MgGraph is
+            # replaced by a function that fails loudly: no real sign-in can happen.
+            $output = Join-Path -Path $TestDrive -ChildPath 'entry-ff3'
+            $command = @"
+function global:Connect-MgGraph { throw 'TEST: sign-in must not be attempted' }
+& '$($script:Entry.Source)' -Mode EnforceUser -TenantId contoso-lab.onmicrosoft.com -UserPrincipalName adele@contoso-lab.onmicrosoft.com -TargetState Disabled -OutputPath '$output' *> `$null
+exit `$LASTEXITCODE
+"@
+            $null = & (Get-Process -Id $PID).Path -NoProfile -NonInteractive -Command $command
+            $LASTEXITCODE | Should -Be 1
+            $log = Get-ChildItem -LiteralPath $output -Recurse -Filter 'RunLog.txt' | Get-Content -Raw
+            $log | Should -Match '-ExclusionListPath is required with -Mode EnforceUser'
+            $log | Should -Match 'Stopped before sign-in\. Nothing was read or changed\.'
+            $log | Should -Not -Match 'TEST: sign-in'
+        }
+
         It 'defaults -OutputPath to .\MfaAuditTool-Output' {
             # A script's default values are not in Get-Command's output, so read
             # the default from the script's own parameter block.
@@ -1755,17 +2024,17 @@ Describe 'MfaAuditTool' {
             $outputParam.DefaultValue.Value | Should -Be '.\MfaAuditTool-Output'
         }
 
-        It 'starts <Name> with the project header, version 1.1.0 of 2026-12-16' -ForEach @(
+        It 'starts <Name> with the project header, version 1.1.1 of 2026-12-22' -ForEach @(
             @{ Name = 'MfaAuditTool.psm1' }
             @{ Name = 'Invoke-MfaAuditTool.ps1' }
             @{ Name = 'tests/MfaAuditTool.Tests.ps1' }
         ) {
             $lines = @(Get-Content -LiteralPath (Join-Path -Path $PSScriptRoot -ChildPath '..' -AdditionalChildPath $Name) -TotalCount 7)
-            $lines | Should -Be @('<#', '.SYNOPSIS', '    MFA Audit Tool', '    Version 1.1.0', '    2026-12-16', '    Author: Elias Karam', '    Academic project — lab use only.')
+            $lines | Should -Be @('<#', '.SYNOPSIS', '    MFA Audit Tool', '    Version 1.1.1', '    2026-12-22', '    Author: Elias Karam', '    Academic project — lab use only.')
         }
 
         It 'has the same version in the headers and in $Script:ToolVersion' {
-            InModuleScope MfaAuditTool { $Script:ToolVersion } | Should -Be '1.1.0'
+            InModuleScope MfaAuditTool { $Script:ToolVersion } | Should -Be '1.1.1'
         }
     }
 }
