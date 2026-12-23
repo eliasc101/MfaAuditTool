@@ -1,8 +1,8 @@
 ﻿<#
 .SYNOPSIS
     MFA Audit Tool — Lab harness
-    Version 1.1.0
-    2026-12-16
+    Version 1.1.1
+    2026-12-23
     Author: Elias Karam
     Academic project — lab use only.
 
@@ -118,7 +118,9 @@
 
 .PARAMETER UseDeviceCode
     Sign in with a device code (https://microsoft.com/devicelogin) instead of a
-    browser window.
+    browser window. The message with the code is shown on screen, not written
+    to InitializeLog.txt. (Harness 1.1.0 and earlier did not show it, so the
+    sign-in timed out.)
 
 .EXAMPLE
     .\lab\Initialize-MfaLab.ps1 -LabTenantDomain CascadeRidgeLab.onmicrosoft.com -WhatIf

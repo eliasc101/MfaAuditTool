@@ -1,8 +1,8 @@
 ﻿<#
 .SYNOPSIS
     MFA Audit Tool — Lab harness
-    Version 1.1.0
-    2026-12-16
+    Version 1.1.1
+    2026-12-23
     Author: Elias Karam
     Academic project — lab use only.
 
@@ -48,7 +48,7 @@ $ErrorActionPreference = 'Stop'
 # SETTINGS
 # =============================================================================
 
-$Script:HarnessVersion = '1.1.0'
+$Script:HarnessVersion = '1.1.1'
 
 # -----------------------------------------------------------------------------
 # The tag. Users the harness creates get companyName = MfaLabSeed. Groups,
@@ -673,7 +673,18 @@ function Connect-MfaLabGraph {
         ContextScope = 'Process'
     }
     if ($UseDeviceCode) { $connectParams.UseDeviceCode = $true }
-    $null = Connect-MgGraph @connectParams
+
+    # With -UseDeviceCode, Connect-MgGraph writes the device code message ("To
+    # sign in, use a web browser to open the page https://microsoft.com/devicelogin
+    # and enter the code ... to authenticate.") to the OUTPUT stream while it
+    # waits for the sign-in (Microsoft.Graph.Authentication 2.42.0: its device
+    # code callback calls the cmdlet's WriteObject; microsoftgraph/
+    # msgraph-sdk-powershell issue #2798). Harness 1.1.0 and earlier discarded
+    # that output ($null = ...), so the code was never shown and the sign-in
+    # timed out. Out-Host shows each line on screen as soon as it is written,
+    # and this function still returns nothing to its caller. The message is not
+    # written to the run log: the code is a short-lived sign-in secret.
+    Connect-MgGraph @connectParams | Out-Host
 }
 
 

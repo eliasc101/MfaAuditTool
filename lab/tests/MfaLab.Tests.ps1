@@ -1,8 +1,8 @@
 ﻿<#
 .SYNOPSIS
     MFA Audit Tool — Lab harness
-    Version 1.1.0
-    2026-12-16
+    Version 1.1.1
+    2026-12-23
     Author: Elias Karam
     Academic project — lab use only.
 
@@ -27,6 +27,9 @@
         Planning             empty tenant, order of steps, scenarios, the SMS
                              step, non-lab members of LAB-SMS-Methods
         Passwords, Graph wrapper
+        Device code sign-in  the device code message reaches the console, is in
+                             no log or file, and adds nothing to the exit code
+                             (harness 1.1.1, FF-4)
         End to end           Initialize -> the tool's Report (expected verdicts
                              for both scenarios) -> the tool's EnforceAll -WhatIf
                              as op.policyadmin -> Reset (idempotent, drift,
@@ -743,11 +746,11 @@ Describe 'MfaLab' {
             @{ Name = 'tests/MfaLab.Tests.ps1' }
         ) {
             $lines = @(Get-Content -LiteralPath (Join-Path -Path $script:RepoRoot -ChildPath "lab/$Name") -TotalCount 7)
-            $lines | Should -Be @('<#', '.SYNOPSIS', '    MFA Audit Tool — Lab harness', '    Version 1.1.0', '    2026-12-16', '    Author: Elias Karam', '    Academic project — lab use only.')
+            $lines | Should -Be @('<#', '.SYNOPSIS', '    MFA Audit Tool — Lab harness', '    Version 1.1.1', '    2026-12-23', '    Author: Elias Karam', '    Academic project — lab use only.')
         }
 
         It 'has the same harness version in the header and in $Script:HarnessVersion' {
-            InModuleScope MfaLab { $Script:HarnessVersion } | Should -Be '1.1.0'
+            InModuleScope MfaLab { $Script:HarnessVersion } | Should -Be '1.1.1'
         }
 
         It '<Name> accepts only an initial domain (one label + .onmicrosoft.com)' -ForEach @(
@@ -874,6 +877,51 @@ Describe 'MfaLab' {
             Mock Read-Host -ModuleName MfaLab -MockWith { throw 'PowerShell is in NonInteractive mode.' }
             Mock Write-Host -ModuleName MfaLab -MockWith { }
             InModuleScope MfaLab -Parameters @{ Domain = $script:Domain } { param($Domain) Confirm-MfaLabTypedDomain -Domain $Domain -ChangeCount 1 } | Should -BeFalse
+        }
+    }
+
+    Describe 'Device code sign-in (FF-4)' {
+        BeforeAll { Enable-FakeLabGraphMock }
+
+        BeforeEach {
+            Build-FakeLabTenant
+            $script:LabOutput = Join-Path -Path $TestDrive -ChildPath ([guid]::NewGuid().ToString())
+            # Like the Graph SDK: the device code message goes to the OUTPUT stream.
+            Mock Connect-MgGraph -ModuleName MfaLab -MockWith { 'To sign in, use a web browser to open the page https://microsoft.com/devicelogin and enter the code ABCD12345 to authenticate.' }
+            Mock Out-Host -ModuleName MfaLab -MockWith { }
+        }
+
+        It 'Connect-MfaLabGraph sends the device code message to the console and returns nothing' {
+            $output = InModuleScope MfaLab { Connect-MfaLabGraph -TenantId 'CascadeRidgeLab.onmicrosoft.com' -UseDeviceCode }
+
+            $output | Should -BeNullOrEmpty
+            @($output).Count | Should -Be 0
+            Should -Invoke Out-Host -ModuleName MfaLab -Times 1 -Exactly -ParameterFilter {
+                $InputObject -eq 'To sign in, use a web browser to open the page https://microsoft.com/devicelogin and enter the code ABCD12345 to authenticate.'
+            }
+            Should -Invoke Connect-MgGraph -ModuleName MfaLab -Times 1 -Exactly -ParameterFilter { $UseDeviceCode -and $ContextScope -eq 'Process' -and $NoWelcome }
+        }
+
+        It 'Initialize and Reset -WhatIf with -UseDeviceCode show the message, return only the exit code, and write the code to no file' {
+            $common = @{ LabTenantDomain = $script:Domain; Scenario = 'ConditionalAccess'; OutputPath = $script:LabOutput; UseDeviceCode = $true }
+
+            $initialize = Invoke-MfaLabRun -Action Initialize @common
+            $reset = Invoke-MfaLabRun -Action Reset -WhatIf @common
+
+            # The message must not leak into the runs' return values.
+            foreach ($result in @(, $initialize) + @(, $reset)) {
+                @($result).Count | Should -Be 1
+                $result | Should -BeOfType [int]
+                $result | Should -Be 0
+            }
+            Should -Invoke Out-Host -ModuleName MfaLab -Times 2 -Exactly -ParameterFilter { "$InputObject" -like '*enter the code ABCD12345 to authenticate.' }
+            foreach ($action in 'Initialize', 'Reset') {
+                $log = Get-LabLog -Action $action
+                $log | Should -Match 'Signing in to CascadeRidgeLab\.onmicrosoft\.com'
+                $log | Should -Not -Match 'ABCD12345'
+                $log | Should -Not -Match 'devicelogin'
+            }
+            @(Get-ChildItem -LiteralPath $script:LabOutput -Recurse -File | Select-String -Pattern 'ABCD12345' -SimpleMatch).Count | Should -Be 0
         }
     }
 

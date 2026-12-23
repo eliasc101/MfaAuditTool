@@ -1,8 +1,8 @@
 ﻿<#
 .SYNOPSIS
     MFA Audit Tool
-    Version 1.1.1
-    2026-12-22
+    Version 1.1.2
+    2026-12-23
     Author: Elias Karam
     Academic project — lab use only.
 
@@ -177,7 +177,9 @@
 
 .PARAMETER UseDeviceCode
     Sign in with a device code (enter a code at https://microsoft.com/devicelogin
-    on any device) instead of a browser window.
+    on any device) instead of a browser window. The message with the code is
+    shown on screen, not written to RunLog.txt. (Version 1.1.1 and earlier did
+    not show it, so the sign-in timed out.)
 
 .EXAMPLE
     .\Invoke-MfaAuditTool.ps1 -Mode Report -TenantId contoso-lab.onmicrosoft.com

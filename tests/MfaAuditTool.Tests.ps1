@@ -1,8 +1,8 @@
 ﻿<#
 .SYNOPSIS
     MFA Audit Tool
-    Version 1.1.1
-    2026-12-22
+    Version 1.1.2
+    2026-12-23
     Author: Elias Karam
     Academic project — lab use only.
 
@@ -31,7 +31,8 @@
     Other blocks cover method classification, method usability under the
     authentication methods policy (version 1.1.0), its migration state and the
     exclusion list required for EnforceUser (version 1.1.1, marked FF-2 and
-    FF-3), exclusion CSV checks, scope rules, the wrong-tenant check and the
+    FF-3), the device code message shown on screen (version 1.1.2, FF-4),
+    exclusion CSV checks, scope rules, the wrong-tenant check and the
     ChangeLog.csv format.
 
     Run from the tool folder:
@@ -668,6 +669,84 @@ Describe 'MfaAuditTool' {
             Mock Invoke-MfaGraphRequest -ModuleName MfaAuditTool -MockWith { throw 'Graph is down' }
             Invoke-ToolRun @{ Mode = 'Report' } | Should -Be 1
             Should -Invoke Disconnect-MgGraph -ModuleName MfaAuditTool -Times 1 -Exactly
+        }
+    }
+
+    Describe 'Device code sign-in (FF-4)' {
+        BeforeAll {
+            Enable-FakeGraphMock
+            $script:EntryScriptPath = (Resolve-Path -LiteralPath (Join-Path -Path $PSScriptRoot -ChildPath '..' -AdditionalChildPath 'Invoke-MfaAuditTool.ps1')).Path
+        }
+
+        BeforeEach {
+            $script:GrantedScopes = $script:AllScopes
+            $script:Fake = Build-FakeTenant
+            Add-FakeUser -Tenant $script:Fake -Id 'u1' -Upn "adele@$($script:Domain)" -MethodTypes @('microsoftAuthenticatorAuthenticationMethod')
+            # Like the Graph SDK: the device code message goes to the OUTPUT stream.
+            Mock Connect-MgGraph -ModuleName MfaAuditTool -MockWith { 'To sign in, use a web browser to open the page https://microsoft.com/devicelogin and enter the code ABCD12345 to authenticate.' }
+            Mock Out-Host -ModuleName MfaAuditTool -MockWith { }
+        }
+
+        It 'Connect-MfaGraph sends the device code message to the console and returns nothing' {
+            $output = InModuleScope MfaAuditTool { Connect-MfaGraph -TenantId 'contoso-lab.onmicrosoft.com' -Scopes @('User.Read') -UseDeviceCode }
+
+            $output | Should -BeNullOrEmpty
+            @($output).Count | Should -Be 0
+            Should -Invoke Out-Host -ModuleName MfaAuditTool -Times 1 -Exactly -ParameterFilter {
+                $InputObject -eq 'To sign in, use a web browser to open the page https://microsoft.com/devicelogin and enter the code ABCD12345 to authenticate.'
+            }
+            Should -Invoke Connect-MgGraph -ModuleName MfaAuditTool -Times 1 -Exactly -ParameterFilter { $UseDeviceCode -and $ContextScope -eq 'Process' -and $NoWelcome }
+        }
+
+        It '<Mode> with -UseDeviceCode shows the message, returns only the exit code (<Expected>), and writes the code to no file' -ForEach @(
+            @{ Mode = 'Report'; Expected = 0 }
+            @{ Mode = 'EnforceUser'; Expected = 0 }
+        ) {
+            $parameters = @{ Mode = $Mode; UseDeviceCode = $true }
+            if ($Mode -eq 'EnforceUser') {
+                $parameters.UserPrincipalName = "adele@$($script:Domain)"
+                $parameters.ExclusionListPath = Add-ExclusionFile
+            }
+
+            $result = Invoke-ToolRun $parameters
+
+            # The message must not leak into the run's return value.
+            @($result).Count | Should -Be 1
+            $result | Should -BeOfType [int]
+            $result | Should -Be $Expected
+            Should -Invoke Out-Host -ModuleName MfaAuditTool -Times 1 -Exactly -ParameterFilter { "$InputObject" -like '*enter the code ABCD12345 to authenticate.' }
+            $log = Get-LastRunLog
+            $log | Should -Match 'Signing in to contoso-lab\.onmicrosoft\.com'
+            $log | Should -Not -Match 'ABCD12345'
+            $log | Should -Not -Match 'devicelogin'
+            @(Get-ChildItem -LiteralPath $script:OutputPath -Recurse -File | Select-String -Pattern 'ABCD12345' -SimpleMatch).Count | Should -Be 0
+        }
+
+        It 'the message reaches the real console during sign-in (separate PowerShell process, entry script)' {
+            # A separate process, so the entry script's Import-Module -Force and
+            # exit cannot touch this session. Connect-MgGraph is replaced by a
+            # function that writes the message to the output stream, as the SDK
+            # does; Get-MgContext then reports no sign-in, so the run stops with
+            # exit code 1 before any Graph call. Nothing real is contacted.
+            $output = Join-Path -Path $TestDrive -ChildPath 'entry-ff4'
+            $command = @"
+function global:Connect-MgGraph { 'To sign in, use a web browser to open the page https://microsoft.com/devicelogin and enter the code ABCD12345 to authenticate.' }
+function global:Get-MgContext { `$null }
+function global:Disconnect-MgGraph { }
+& '$($script:EntryScriptPath)' -Mode Report -TenantId contoso-lab.onmicrosoft.com -UseDeviceCode -OutputPath '$output'
+exit `$LASTEXITCODE
+"@
+            $console = (& (Get-Process -Id $PID).Path -NoProfile -NonInteractive -Command $command 2>&1 | Out-String)
+            $LASTEXITCODE | Should -Be 1
+
+            $console | Should -Match ([regex]::Escape('To sign in, use a web browser to open the page https://microsoft.com/devicelogin and enter the code ABCD12345 to authenticate.'))
+            # Shown while signing in: after "Signing in", before the sign-in check.
+            $console.IndexOf('Signing in to contoso-lab.onmicrosoft.com') | Should -BeLessThan $console.IndexOf('ABCD12345')
+            $console.IndexOf('ABCD12345') | Should -BeLessThan $console.IndexOf('Sign-in did not complete')
+
+            $log = Get-ChildItem -LiteralPath $output -Recurse -Filter 'RunLog.txt' | Get-Content -Raw
+            $log | Should -Match 'Sign-in did not complete'
+            $log | Should -Not -Match 'ABCD12345'
         }
     }
 
@@ -2024,17 +2103,17 @@ exit `$LASTEXITCODE
             $outputParam.DefaultValue.Value | Should -Be '.\MfaAuditTool-Output'
         }
 
-        It 'starts <Name> with the project header, version 1.1.1 of 2026-12-22' -ForEach @(
+        It 'starts <Name> with the project header, version 1.1.2 of 2026-12-23' -ForEach @(
             @{ Name = 'MfaAuditTool.psm1' }
             @{ Name = 'Invoke-MfaAuditTool.ps1' }
             @{ Name = 'tests/MfaAuditTool.Tests.ps1' }
         ) {
             $lines = @(Get-Content -LiteralPath (Join-Path -Path $PSScriptRoot -ChildPath '..' -AdditionalChildPath $Name) -TotalCount 7)
-            $lines | Should -Be @('<#', '.SYNOPSIS', '    MFA Audit Tool', '    Version 1.1.1', '    2026-12-22', '    Author: Elias Karam', '    Academic project — lab use only.')
+            $lines | Should -Be @('<#', '.SYNOPSIS', '    MFA Audit Tool', '    Version 1.1.2', '    2026-12-23', '    Author: Elias Karam', '    Academic project — lab use only.')
         }
 
         It 'has the same version in the headers and in $Script:ToolVersion' {
-            InModuleScope MfaAuditTool { $Script:ToolVersion } | Should -Be '1.1.1'
+            InModuleScope MfaAuditTool { $Script:ToolVersion } | Should -Be '1.1.2'
         }
     }
 }
