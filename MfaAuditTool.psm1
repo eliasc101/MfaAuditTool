@@ -1,8 +1,8 @@
 ﻿<#
 .SYNOPSIS
     MFA Audit Tool
-    Version 1.1.1
-    2026-12-22
+    Version 1.1.2
+    2026-12-23
     Author: Elias Karam
     Academic project — lab use only.
 
@@ -50,7 +50,7 @@ $ErrorActionPreference = 'Stop'
 # =============================================================================
 
 # Keep in sync with "Version" in the header of every file of this tool.
-$Script:ToolVersion = '1.1.1'
+$Script:ToolVersion = '1.1.2'
 
 # -----------------------------------------------------------------------------
 # Microsoft Graph permissions (delegated scopes) asked for at sign-in, per mode.
@@ -91,7 +91,11 @@ $Script:ToolVersion = '1.1.1'
 #       Same permission. The page says the method "doesn't support any optional
 #       query parameters", but its example reply suggests $select; if Graph
 #       refuses this read (HTTP 400), the tool uses the full reply's value
-#       (checked 2026-12-22).
+#       (checked 2026-12-22). OBSERVED in the lab on 2026-12-22 (run
+#       20261222-182513): Graph v1.0 refused this read with HTTP 400 "Query
+#       option 'Select' is not allowed", and the full reply had no
+#       policyMigrationState, so the tool logged the state as unknown, as
+#       designed.
 #   GroupMember.Read.All
 #       POST /users/{id}/checkMemberGroups. The page lists "User.ReadBasic.All and
 #       GroupMember.Read.All" as least privileged; this tool already holds
@@ -711,7 +715,18 @@ function Connect-MfaGraph {
         ContextScope = 'Process'
     }
     if ($UseDeviceCode) { $connectParams.UseDeviceCode = $true }
-    $null = Connect-MgGraph @connectParams
+
+    # With -UseDeviceCode, Connect-MgGraph writes the device code message ("To
+    # sign in, use a web browser to open the page https://microsoft.com/devicelogin
+    # and enter the code ... to authenticate.") to the OUTPUT stream while it
+    # waits for the sign-in (Microsoft.Graph.Authentication 2.42.0: its device
+    # code callback calls the cmdlet's WriteObject; microsoftgraph/
+    # msgraph-sdk-powershell issue #2798). Version 1.1.1 and earlier discarded
+    # that output ($null = ...), so the code was never shown and the sign-in
+    # timed out. Out-Host shows each line on screen as soon as it is written,
+    # and this function still returns nothing to its caller. The message is not
+    # written to RunLog.txt: the code is a short-lived sign-in secret.
+    Connect-MgGraph @connectParams | Out-Host
 }
 
 # Returns the required scopes that the sign-in did NOT grant (nothing = all

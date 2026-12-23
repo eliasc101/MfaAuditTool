@@ -1,6 +1,6 @@
 # MFA Audit Tool
 
-Version 1.1.1 · 2026-12-22 · Author: Elias Karam
+Version 1.1.2 · 2026-12-23 · Author: Elias Karam
 
 **Academic project — lab use only.**
 
@@ -52,6 +52,7 @@ policy lets the user use (version 1.1.0); see
 - [Lab setup](#lab-setup)
 - [Running the tests](#running-the-tests)
 - [Known limitations](#known-limitations)
+- [Known issues](#known-issues)
 - [Changelog](#changelog)
 
 ---
@@ -165,7 +166,11 @@ same v1.0 call, asking for the migration state by name; see
 ## How to run each mode
 
 Run from the tool folder in PowerShell 7. Use `-UseDeviceCode` on any mode to
-sign in with a code instead of a browser window.
+sign in with a code instead of a browser window. The message with the code
+("To sign in, use a web browser to open the page https://microsoft.com/devicelogin
+and enter the code ... to authenticate.") is shown on screen; it is not written
+to `RunLog.txt`. Version 1.1.1 and earlier did not show it (see
+[Known issues](#known-issues)).
 
 ### 1. Report (read-only, start here)
 
@@ -339,6 +344,14 @@ example reply suggests `$select`; if Graph refuses the explicit read with HTTP
 400, the tool logs that (DETAIL) and goes on with the full reply. Any other
 error on either read stops the run, as for every read.
 
+**Observed in the lab on 2026-12-22** (run `20261222-182513`): Graph v1.0
+refused `GET policies/authenticationMethodsPolicy?$select=policyMigrationState`
+with HTTP 400 "Query option 'Select' is not allowed", and the full reply had no
+`policyMigrationState`. The tool logged the state as `unknown`, with no WARNING
+and no ReviewFlag, as designed. So in that tenant neither read returns the
+state; check it in the Entra admin center (see
+[Known limitations](#known-limitations)).
+
 The tool only changes what "registered" means. The verdict rules, the guard,
 the exclusion and admin-role rules and the EnforceAll target selection are as
 before (target selection does not look at `IsRegistered`).
@@ -490,7 +503,7 @@ user on the exclusion list is refused, also for `-TargetState Disabled`.
 
 ## Lab setup
 
-Lab harness 1.1.0 · 2026-12-16. Two scripts in `lab\` seed and reset an
+Lab harness 1.1.1 · 2026-12-23. Two scripts in `lab\` seed and reset an
 isolated Microsoft 365 **lab** tenant (Business Premium trial, fictional users
 only) for testing this tool. They are a test harness, separate from the tool,
 and follow the same rules: PowerShell 7.2+, Microsoft.Graph.Authentication only,
@@ -822,7 +835,7 @@ Delegated scopes, all asked for at sign-in (Initialize and Reset ask for the
 same list). Each is the least-privileged permission Microsoft Learn lists for
 the calls that need it, checked on 2026-12-15 (the SMS calls on 2026-12-16).
 The list lives in one place: `$Script:Scopes` in `lab\MfaLab.psm1`. Lab harness
-1.1.0 adds no scope.
+1.1.0 adds no scope, and 1.1.1 neither.
 
 | Scope | Used for | Microsoft Learn |
 |---|---|---|
@@ -883,7 +896,7 @@ Everything goes to `lab\output\`, which `.gitignore` keeps out of Git:
 |---|---|
 | `LabCredentials.csv` | `UserPrincipalName, Password, SetOnUtc` for every user the lab created or re-created. **Plain text.** |
 | `exclusions.lab.csv` | The exclusion list for the tool's `-ExclusionListPath`: `breakglass01`, `svc-scanner`, `svc-sync`, `frontdesk-shared`, `conf-room-a`. Written on every run, `-WhatIf` included. |
-| `InitializeLog.txt`, `ResetLog.txt` | Every step of every run, timestamped and appended. No passwords. |
+| `InitializeLog.txt`, `ResetLog.txt` | Every step of every run, timestamped and appended. No passwords, no device codes. |
 
 > **Delete `lab\output\LabCredentials.csv` when the project ends.** It holds the
 > lab users' passwords in plain text. Every run ends with this reminder while
@@ -991,8 +1004,10 @@ methods policy's enable, include and exclude settings only:
   Check the state in the Entra admin center ("open the Authentication methods
   policy and click Manage migration",
   [Manage authentication methods](https://learn.microsoft.com/entra/identity/authentication/concept-authentication-methods-manage)).
-  Why Graph leaves the property out, and whether it honors `$select` on this
-  call, could not be checked outside a tenant.
+  In the lab on 2026-12-22 (run `20261222-182513`) this happened: Graph v1.0
+  refused `$select` on this call with HTTP 400 "Query option 'Select' is not
+  allowed" and its full reply had no `policyMigrationState`, so the tool logged
+  `unknown`. Why Graph leaves the property out is not known.
 - **SMS and voice retirement.** Microsoft-provided SMS and voice authentication
   is retired on **2027-02-01** (2027-07-01 for Global Administrators and
   external users); after that, users whose only MFA method is SMS or voice must
@@ -1002,7 +1017,34 @@ methods policy's enable, include and exclude settings only:
   `Summary.txt` warns with the number of users whose usable MFA methods are
   phones only.
 
+## Known issues
+
+- **Device code hidden in earlier versions (fixed in tool 1.1.2 and lab
+  harness 1.1.1).** With `-UseDeviceCode`, tool versions 1.0.0 to 1.1.1 and lab
+  harness versions 1.0.0 to 1.1.0 never showed the device code message, so
+  there was no code to enter and the sign-in timed out (observed in the lab on
+  2026-12-22, run `20261222-182109`: after 120 s). `Connect-MgGraph` writes that
+  message to the output stream (`microsoftgraph/msgraph-sdk-powershell` issue
+  #2798), and those versions discarded the output (`$null = Connect-MgGraph
+  ...`). Tool 1.1.2 and harness 1.1.1 send it to the console with `Out-Host`;
+  it is still not written to `RunLog.txt` or the lab logs. With an older
+  version, sign in without `-UseDeviceCode` (browser window).
+
 ## Changelog
+
+### 1.1.2 · 2026-12-23
+
+- **Device code shown on screen (FF-4).** With `-UseDeviceCode`, the device
+  code message from `Connect-MgGraph` now reaches the console (piped to
+  `Out-Host` instead of discarded), so the sign-in no longer times out. It is
+  not written to `RunLog.txt`, and the sign-in step still returns nothing to
+  the run. See [Known issues](#known-issues).
+- Docs: the migration-state section and the module's header note now record
+  the lab observation of 2026-12-22 (HTTP 400 on the `$select` read, no
+  `policyMigrationState` in the full reply, state logged as `unknown`). The
+  FF-2 logic is unchanged.
+- No other change: same scopes, verdict rules, guard, admin-role rule and
+  EnforceAll target selection.
 
 ### 1.1.1 · 2026-12-22
 
@@ -1034,3 +1076,19 @@ methods policy's enable, include and exclude settings only:
 ### 1.0.0 · 2026-12-14
 
 - First release: the `Report`, `EnforceUser` and `EnforceAll` modes.
+
+### Lab harness 1.1.1 · 2026-12-23
+
+- **Device code shown on screen (FF-4).** Same fix as tool 1.1.2:
+  `Initialize-MfaLab.ps1` and `Reset-MfaLab.ps1` with `-UseDeviceCode` now
+  show the device code message (piped to `Out-Host`); it is not written to
+  `InitializeLog.txt` or `ResetLog.txt`. Nothing else changed.
+
+### Lab harness 1.1.0 · 2026-12-16
+
+- SMS turned on in the authentication methods policy for LAB-SMS-Methods only,
+  so the lab table matches tool 1.1.0.
+
+### Lab harness 1.0.0 · 2026-12-15
+
+- First release: `Initialize-MfaLab.ps1` and `Reset-MfaLab.ps1`.
